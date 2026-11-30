@@ -32,9 +32,9 @@ export function sanitizeForwardHeaders(headers: Headers): Record<string, string>
 }
 
 /** Map ``octop://app/api/...`` to ``http://127.0.0.1:<port>/api/...``. */
-export function toBackendUrl(port: number, pathname: string, search: string): string {
+export function toBackendUrl(port: number, pathname: string, search: string, host = "127.0.0.1"): string {
   const rest = pathname.replace(/^\/api/, "");
-  return `http://127.0.0.1:${port}/api${rest}${search}`;
+  return `http://${host.includes(":") ? `[${host}]` : host}:${port}/api${rest}${search}`;
 }
 
 /** Only the app's own ``/api/*`` route is proxied — everything else is static. */

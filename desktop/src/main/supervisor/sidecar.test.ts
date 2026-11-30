@@ -121,6 +121,34 @@ test("start() on a non-executable interpreter fails without an uncaught exceptio
   }
 });
 
+test("健康检查连接最终 IPv6 主机并拒绝提前退出的子进程", async () => {
+  const { createServer } = await import("node:http");
+  const server = createServer((_req, res) => res.end('{"ok":true}'));
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "::1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const supervisor = new SidecarSupervisor({
+    executable: process.execPath,
+    args: ["-e", "setTimeout(() => process.exit(2), 1000)"],
+    env: process.env,
+    cwd: process.cwd(),
+    port: address.port,
+    connectHost: "::1",
+  });
+  try {
+    supervisor.start();
+    assert.equal(await supervisor.waitUntilReady(2000), true);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(await supervisor.waitUntilReady(2000), false);
+  } finally {
+    await supervisor.stop(100);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("stop() is a no-op when the sidecar was never started", async () => {
   const supervisor = new SidecarSupervisor({
     executable: process.execPath,

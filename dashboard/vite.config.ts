@@ -35,6 +35,11 @@ export default defineConfig(({ mode }) => {
   );
   // Allow overriding the backend port via VITE_API_PORT env variable (default: 8088)
   const apiPort = process.env.VITE_API_PORT ?? env.VITE_API_PORT ?? "8088";
+  // 桌面启动注入最终连接主机；普通开发保持回环默认值，IPv6 authority 需方括号。
+  const apiHost = process.env.VITE_API_HOST ?? env.VITE_API_HOST ?? "127.0.0.1";
+  const apiAuthority = `${
+    apiHost.includes(":") ? `[${apiHost}]` : apiHost
+  }:${apiPort}`;
 
   const isProd = mode === "production";
   const analyze = env.ANALYZE === "true";
@@ -302,7 +307,7 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         "/api": {
-          target: `http://127.0.0.1:${apiPort}`,
+          target: `http://${apiAuthority}`,
           changeOrigin: true,
           // Preserve the browser-facing origin so OAuth callbacks do not point
           // at the proxy target (127.0.0.1:8088).

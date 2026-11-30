@@ -41,6 +41,9 @@ def test_exempt_paths() -> None:
     assert is_jwt_exempt_path("/api/auth/oauth/start")
     assert is_jwt_exempt_path("/api/auth/oauth/callback")
     assert is_jwt_exempt_path("/api/auth/oauth/exchange")
+    assert is_jwt_exempt_path("/api/auth/external/exchange")
+    assert not is_jwt_exempt_path("/api/auth/external")
+    assert not is_jwt_exempt_path("/api/auth/external/exchange/extra")
     assert is_jwt_exempt_path("/api/auth/invite/validate")
     assert is_jwt_exempt_path("/api/auth/invite/redeem")
     assert is_jwt_exempt_path("/api/docs")
@@ -50,6 +53,8 @@ def test_exempt_paths() -> None:
     assert not is_jwt_exempt_path("/api/agents/a/threads/t/share")
     assert not is_jwt_exempt_path("/api/auth/oidc/config")
     assert not is_jwt_exempt_path("/api/auth/oauth/providers/feishu")
+    assert not is_jwt_exempt_path("/api/auth/oauth/providers/external")
+    assert not is_jwt_exempt_path("/api/auth/oauth/providers/external/test")
     assert not is_jwt_exempt_path("/api/auth/oauth/bind/start")
     assert not is_jwt_exempt_path("/api/users/invites")
     assert not is_jwt_exempt_path("/api/auth/oidc/config/test")
@@ -250,3 +255,28 @@ async def test_middleware_localizes_auth_errors_by_accept_language(client) -> No
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "TOKEN_EXPIRED"
     assert r.json()["error"]["message"] == "登录已过期，请重新登录。"
+
+
+async def test_cors_preflight_bypasses_jwt(tmp_path: Path) -> None:
+    write_octop_config(tmp_path, cors_origins=["https://external.example"])
+    srv = OctopServer(home=tmp_path)
+    await srv.start()
+    await ensure_control_plane_bound(srv)
+    app = build_app(srv)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as c:
+            r = await c.options(
+                "/api/agents",
+                headers={
+                    "Origin": "https://external.example",
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "authorization",
+                },
+            )
+        assert r.status_code == 200
+        assert r.headers["access-control-allow-origin"] == "https://external.example"
+    finally:
+        await srv.stop()

@@ -41,7 +41,15 @@ def install(app: Any, server: Any) -> None:
         call_next: Callable[[Request], Awaitable[Any]],
     ) -> Any:
         path = request.url.path
-        if not path.startswith("/api/") or is_jwt_exempt_request(request):
+        if (
+            not path.startswith("/api/")
+            or (
+                request.method == "OPTIONS"
+                and "origin" in request.headers
+                and "access-control-request-method" in request.headers
+            )
+            or is_jwt_exempt_request(request)
+        ):
             return await call_next(request)
 
         raw = extract_raw_token(

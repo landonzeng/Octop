@@ -126,6 +126,16 @@ def build_app(server: OctopServer) -> FastAPI:
     app.state.octop_server = server
     _install_exception_handlers(app)
 
+    from octop.api.middleware.bridge_proxy import install as install_bridge_proxy
+
+    # Bridge proxy must sit inside JWT auth so ``request.state.octop_user`` is set
+    # (Starlette runs the last-added middleware first).
+    install_bridge_proxy(app, server)
+    install_jwt_auth(app, server)
+    install_setup_lockdown(app, server)
+
+    # CORS must be the outermost middleware so browser preflight requests are
+    # handled before JWT authentication sees an OPTIONS request without a token.
     if cfg and cfg.cors_origins:
         from octop.api.deps import ACCESS_TOKEN_RESPONSE_HEADER
 
@@ -137,14 +147,6 @@ def build_app(server: OctopServer) -> FastAPI:
             allow_headers=["*"],
             expose_headers=[ACCESS_TOKEN_RESPONSE_HEADER],
         )
-
-    from octop.api.middleware.bridge_proxy import install as install_bridge_proxy
-
-    # Bridge proxy must sit inside JWT auth so ``request.state.octop_user`` is set
-    # (Starlette runs the last-added middleware first).
-    install_bridge_proxy(app, server)
-    install_jwt_auth(app, server)
-    install_setup_lockdown(app, server)
 
     if server.app_runtime is not None and server.app_runtime.bridge_manager is not None:
         from octop.api.bridge_peer import prepare_peer_dashboard_turn
@@ -175,6 +177,7 @@ def build_app(server: OctopServer) -> FastAPI:
         app_config,
         auth,
         auth_device,
+        auth_external,
         auth_ldap,
         auth_mfa,
         auth_oauth,
@@ -252,6 +255,7 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(auth_device.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oidc.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oauth.router, "/api/auth", ["auth"]),
+            _RouterMount(auth_external.router, "/api/auth", ["auth"]),
             _RouterMount(auth_ldap.router, "/api/auth", ["auth"]),
             _RouterMount(invites.public_router, "/api/auth/invite", ["auth"]),
             _RouterMount(preferences.router, "/api", ["auth"]),
