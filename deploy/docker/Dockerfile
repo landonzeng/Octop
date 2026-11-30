@@ -138,10 +138,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        esac \
     && apt-get update && apt-get install -y --no-install-recommends build-essential \
     && if [ "$OCTOP_IMAGE_VARIANT" = "lite" ]; then \
-         uv sync --frozen --no-install-project --no-dev --extra browser; \
+         uv sync --frozen --no-install-project --no-dev --extra browser --extra charts; \
        else \
          uv sync --frozen --no-install-project --no-dev \
-           --extra browser --extra desktop --extra local-embedding --extra knowledge-ocr; \
+           --extra browser --extra desktop --extra local-embedding --extra knowledge-ocr --extra charts; \
        fi \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -165,11 +165,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         if [ -n "$PIP_TRUSTED_HOST" ]; then export UV_INSECURE_HOST="$PIP_TRUSTED_HOST"; fi; \
     fi \
     && if [ "$OCTOP_IMAGE_VARIANT" = "lite" ]; then \
-         uv sync --frozen --no-dev --extra browser \
+         uv sync --frozen --no-dev --extra browser --extra charts \
          && .venv/bin/python -c "import octop"; \
        else \
          uv sync --frozen --no-dev \
-           --extra browser --extra desktop --extra local-embedding --extra knowledge-ocr \
+           --extra browser --extra desktop --extra local-embedding --extra knowledge-ocr --extra charts \
          && .venv/bin/python -c "import cv2, fastembed, huggingface_hub, mss, rapidocr, onnxruntime, pymupdf; import importlib.util; assert importlib.util.find_spec('pynput')" \
          && apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk; \
        fi \
@@ -178,6 +178,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
          apt-get purge -y --auto-remove build-essential; \
        fi \
     && rm -rf /var/lib/apt/lists/* /tmp/*
+
+# full/lite 统一用 Agg 无头绘图到内存，校验 PNG 签名。
+RUN .venv/bin/python -c "import io; import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; output = io.BytesIO(); fig, ax = plt.subplots(); ax.plot([0, 1], [0, 1]); fig.savefig(output, format='png'); plt.close(fig); assert output.getvalue().startswith(b'\x89PNG\r\n\x1a\n')"
 
 # full 只装桌面包，不启动 Xvnc。lite 写明未捆绑桌面和浏览器。
 ARG OCTOP_IMAGE_VARIANT=full

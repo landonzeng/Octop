@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+### 新增
+- 外部业务系统可用共享密钥 HMAC 免登：管理 → 用户配置 App ID 与共享密钥后，`POST /api/auth/external/exchange` 换取 60 秒一次性登录码并自动开户；浏览器经 `/login/external#code=...` 同源换票，地址栏不出现 JWT（#2702）
+
 ## [1.0.3b7] - 2026-11-17
 
 ### 新增

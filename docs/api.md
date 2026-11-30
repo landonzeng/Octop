@@ -37,7 +37,7 @@ admin can clear the lockout with `POST /api/users/{id}/unlock-login`.
 `/api/auth/login`, `/api/auth/captcha`, `/api/auth/oidc/status`, `/api/auth/oidc/start`,
 `/api/auth/oidc/callback`, `/api/auth/oidc/exchange`, `/api/auth/oauth/status`,
 `/api/auth/oauth/start`, `/api/auth/oauth/callback`, `/api/auth/oauth/exchange`,
-`/api/auth/ldap/status`, `/api/auth/passkey/status`,
+`/api/auth/external/exchange`, `/api/auth/ldap/status`, `/api/auth/passkey/status`,
 `/api/connectors/oauth/callback`, and `/api/internal/mcp/*`. All other routes are JWT-gated by
 `api/middleware/jwt_auth.py`; the setup lockdown middleware
 (`api/middleware/setup_lockdown.py`) additionally blocks non-setup
@@ -94,11 +94,12 @@ does not set these headers itself.
 | `POST`   | `/auth/oauth/start` | public | body `{kind, redirect_after?}` → authorization URL |
 | `GET`    | `/auth/oauth/callback` | public | App OAuth callback (`code` or DingTalk `authCode`); same completion page as OIDC |
 | `POST`   | `/auth/oauth/exchange` | public | Same one-time code exchange as `/auth/oidc/exchange` |
+| `POST`   | `/auth/external/exchange` | public | Trusted server-to-server sign-on: body `{app_id, username, timestamp, nonce, signature, display_name?, email?}` — HMAC-SHA256 hex of `app_id\nusername\ntimestamp\nnonce` with the configured shared secret → exactly `{login_code, expires_in}` (60s one-time code, not a JWT). `timestamp` is Unix seconds within ±300 seconds inclusive; signed text fields reject ASCII control characters and DEL. Nonces are single-use and retained until `max(now, timestamp) + 301`, independently of the login-code record. The caller redirects the browser to `/login/external#code=<login_code>&redirect=<internal path>`; the page exchanges the code same-origin at `POST /api/auth/oidc/exchange`, preserving the standard JWT response and last-login update. Unknown SSO identities are auto-provisioned through the existing default-role flow; matching local usernames are not auto-linked. Anonymous authentication failures return `AUTH_FAILED` without reason leakage and are audited server-side; repeated signature/authentication failures use an independent throttle and return `429 LOGIN_LOCKED` (configuration failures do not consume that budget). Disabled accounts retain `403 USER_DISABLED`. The shared secret is stored encrypted and held by the Octop administrator and external operator; update the provider secret to rotate it, invalidating old signatures immediately. The browser URL contains only the short-lived code in its hash, never a JWT |
 | `POST`   | `/auth/oauth/bind/start` | user | body `{kind, redirect_after?}` → bind the identity to the current user |
 | `POST`   | `/auth/oauth/unbind` | user | Unlink one SSO identity by `kind` (requires a local password when it is the last login method) |
-| `GET`    | `/auth/oauth/providers/{kind}` | admin | Provider config; `kind` is `oidc`, `feishu`, `dingtalk`, or `wecom` |
-| `PUT`    | `/auth/oauth/providers/{kind}` | admin | Upsert provider config; `client_secret` is write-only; WeCom uses `extra.agent_id` |
-| `POST`   | `/auth/oauth/providers/{kind}/test` | admin | Test provider credentials |
+| `GET`    | `/auth/oauth/providers/{kind}` | corresponding SSO permission (admin bypass) | Provider config; `kind` is `oidc`, `feishu`, `dingtalk`, `wecom`, or `external`. External config requires `sso_external`, uses `client_id` as App ID and `client_secret` as the shared secret, and omits `redirect_uri`; it does not add a login-page button or browser authorization flow |
+| `PUT`    | `/auth/oauth/providers/{kind}` | corresponding SSO permission (admin bypass) | Upsert provider config; `client_secret` is write-only (omit to preserve it); WeCom uses `extra.agent_id`; external secrets must be at least 16 characters |
+| `POST`   | `/auth/oauth/providers/{kind}/test` | corresponding SSO permission (admin bypass) | Test provider credentials; external checks the stored App ID and secret without an outbound OAuth flow |
 | `GET`    | `/auth/ldap/status` | public | `{enabled, display_name}` for the login page hint |
 | `GET`    | `/auth/passkey/status` | public | `{passwordless_login}` — whether the login page offers “Sign in with a passkey”. Default `false` until an admin enables it |
 | `GET`    | `/auth/ldap/config` | admin | Directory settings; `bind_password` is never returned (`has_bind_password` instead) |

@@ -57,6 +57,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# 无头图表生成，Docker full/lite 均内置。
+charts = ["matplotlib>=3.10,<4"]
 # PEP 621 extras — kept so `pip install -e ".[dev]"` keeps working for
 # legacy / CI flows. `uv sync` reads `[dependency-groups].dev` below.
 dev = [

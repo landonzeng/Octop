@@ -58,6 +58,8 @@ export function viteLaunch(options: {
   sourceDir: string;
   port: number;
   apiPort: number;
+  /** 桌面解析后的后端连接主机。 */
+  apiHost?: string;
   baseEnv: NodeJS.ProcessEnv;
 }): { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv } {
   const bin = process.platform === "win32" ? "vite.cmd" : "vite";
@@ -68,6 +70,7 @@ export function viteLaunch(options: {
     env: {
       ...options.baseEnv,
       VITE_API_PORT: String(options.apiPort),
+      VITE_API_HOST: options.apiHost ?? "127.0.0.1",
       VITE_DEV_PORT: String(options.port),
       VITE_HMR_CLIENT_PORT: String(options.port),
     },
@@ -105,6 +108,8 @@ export async function startDashboardDevServer(options: {
   sourceDir: string;
   port: number;
   apiPort: number;
+  /** 桌面解析后的后端连接主机。 */
+  apiHost?: string;
 }): Promise<void> {
   if (child) return;
   const launch = viteLaunch({ ...options, baseEnv: process.env });
