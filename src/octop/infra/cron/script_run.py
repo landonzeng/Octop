@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -63,6 +65,34 @@ def _shell_quote(path: str) -> str:
     return shlex.quote(path)
 
 
+def _host_bash_path(interpreter: str, script: Path) -> str:
+    """转换 Windows Bash 可识别的脚本路径；其他平台保持原始路径。"""
+    raw = str(script)
+    if os.name != "nt":
+        return raw
+    normalized = interpreter.replace("/", "\\").lower()
+    if normalized.endswith("\\windows\\system32\\bash.exe"):
+        result: subprocess.CompletedProcess[str] | None
+        try:
+            result = subprocess.run(
+                [interpreter, "-c", f"wslpath -a -u -- {_shell_quote(raw)}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+        drive, separator, tail = raw.partition(":")
+        if len(drive) == 1 and separator:
+            return f"/mnt/{drive.lower()}{tail.replace(chr(92), '/')}"
+        return raw.replace("\\", "/")
+    return raw.replace("\\", "/")
+
+
 def _host_command(lang: str, script: Path) -> list[str]:
     if lang == "python":
         return [sys.executable, str(script)]
@@ -70,7 +100,7 @@ def _host_command(lang: str, script: Path) -> list[str]:
         for name in ("bash", "sh"):
             found = shutil.which(name)
             if found:
-                return [found, str(script)]
+                return [found, _host_bash_path(found, script)]
         raise ScriptRunError("interpreter_missing", "bash")
     for name in ("pwsh", "powershell"):
         found = shutil.which(name)
@@ -217,7 +247,8 @@ async def _run_on_host(
             owned = Path(temp_dir.name) / f"script{_SUFFIX.get(lang, '.txt')}"
             owned.write_text(script_body, encoding="utf-8")
             target = owned
-        argv = _host_command(lang, target)
+        # 路径转换可能调用带超时的 wslpath，放到线程中避免阻塞事件循环。
+        argv = await asyncio.to_thread(_host_command, lang, target)
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(work),

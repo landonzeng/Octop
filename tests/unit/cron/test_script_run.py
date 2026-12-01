@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import shlex
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from octop.infra.cron.script_run import SCRIPT_TIMEOUT_SECONDS, ScriptRunError, run_cron_script
+from octop.infra.cron.script_run import (
+    SCRIPT_TIMEOUT_SECONDS,
+    ScriptRunError,
+    _host_bash_path,
+    _host_command,
+    run_cron_script,
+)
 
 
 class _Workspace:
@@ -24,6 +33,65 @@ class _Workspace:
 
     async def aexists(self, path: str) -> bool:
         return (self.workspace_dir / path).is_file()
+
+
+def test_non_windows_bash_path_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = Path(r"C:\octop\cron\script.sh")
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "posix")
+    assert _host_bash_path(r"C:\Windows\System32\bash.exe", script) == str(script)
+
+
+def test_windows_wsl_bash_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟 UTF-8 的 wslpath 输出，验证路径转换及调用参数。"""
+    interpreter = r"C:\Windows\System32\bash.exe"
+    script = Path(r"C:\Users\octop\AppData\Local\Temp\script.sh")
+    converted = "/custom/挂载/script.sh"
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=f"{converted}\n"))
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "nt")
+    monkeypatch.setattr("octop.infra.cron.script_run.subprocess.run", run)
+    assert _host_bash_path(interpreter, script) == converted
+    run.assert_called_once_with(
+        [interpreter, "-c", f"wslpath -a -u -- {shlex.quote(str(script))}"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    monkeypatch.setattr(
+        "octop.infra.cron.script_run.shutil.which",
+        lambda name: interpreter if name == "bash" else None,
+    )
+    assert _host_command("bash", script) == [interpreter, converted]
+    assert run.call_count == 2
+
+
+def test_windows_wsl_bash_path_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟 wslpath 失败，验证回退路径不依赖宿主挂载配置。"""
+    script = Path(r"C:\Users\octop\AppData\Local\Temp\script.sh")
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, stdout=""))
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "nt")
+    monkeypatch.setattr("octop.infra.cron.script_run.subprocess.run", run)
+    assert _host_bash_path(r"C:\Windows\System32\bash.exe", script) == (
+        "/mnt/c/Users/octop/AppData/Local/Temp/script.sh"
+    )
+    run.assert_called_once()
+
+
+def test_windows_git_bash_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = Path(r"D:\octop\cron scripts\script.sh")
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "nt")
+    assert _host_bash_path(r"C:\Program Files\Git\bin\bash.exe", script) == (
+        "D:/octop/cron scripts/script.sh"
+    )
+    monkeypatch.setattr(
+        "octop.infra.cron.script_run.shutil.which",
+        lambda name: r"C:\Program Files\Git\bin\bash.exe" if name == "bash" else None,
+    )
+    assert _host_command("bash", script) == [
+        r"C:\Program Files\Git\bin\bash.exe",
+        "D:/octop/cron scripts/script.sh",
+    ]
 
 
 @pytest.mark.asyncio
