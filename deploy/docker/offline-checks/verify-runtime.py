@@ -10,6 +10,15 @@ import urllib.request
 DIRECTORY = Path(__file__).resolve().parent
 METADATA = json.loads((DIRECTORY / 'metadata.json').read_text(encoding='utf-8'))
 TAG = METADATA['image_tag']
+# 旧交付包缺失平台字段时沿用 linux/amd64 full；显式字段必须一致。
+TARGET_OS = METADATA.get('os', 'linux')
+ARCHITECTURE = METADATA.get('architecture', 'amd64')
+PLATFORM = METADATA.get('platform', f'{TARGET_OS}/{ARCHITECTURE}')
+VARIANT = METADATA.get('variant', 'full')
+assert TARGET_OS == 'linux', f'Unsupported OS: {TARGET_OS}'
+assert ARCHITECTURE in ('amd64', 'arm64'), f'Unsupported architecture: {ARCHITECTURE}'
+assert f'{TARGET_OS}/{ARCHITECTURE}' == PLATFORM, f'Contradictory platform: {PLATFORM}'
+assert VARIANT == 'full', f'Unsupported variant: {VARIANT}'
 PREFIX = 'octop-offline-check-' + METADATA['verification_run']
 
 
@@ -41,7 +50,7 @@ try:
     for suffix, network_args in (("none", ["--network", "none"]), ("port", ["--publish", "127.0.0.1::8088"])):
         name = PREFIX + "-" + suffix
         assert docker("container", "inspect", name, check=False).returncode != 0, f"Existing container: {name}"
-        docker("run", "--detach", "--pull=never", "--platform", "linux/amd64", "--name", name, "--shm-size=1g", "--tmpfs", "/data/.octop:rw,size=256m", "--env", "LANGFUSE_TRACING_ENABLED=false", "--env", "OCTOP_ENABLE_API_DOCS=true", "--env", "OCTOP_DEFAULT_PASSWORD=" + password, *network_args, TAG)
+        docker("run", "--detach", "--pull=never", "--platform", PLATFORM, "--name", name, "--shm-size=1g", "--tmpfs", "/data/.octop:rw,size=256m", "--env", "LANGFUSE_TRACING_ENABLED=false", "--env", "OCTOP_ENABLE_API_DOCS=true", "--env", "OCTOP_DEFAULT_PASSWORD=" + password, *network_args, TAG)
         created.append(name)
         wait_healthy(name)
         details = json.loads(docker("inspect", name).stdout)[0]
@@ -50,6 +59,7 @@ try:
         assert not any(m["Type"] in {"bind", "volume"} for m in details["Mounts"])
         if suffix == "none":
             assert details["HostConfig"]["NetworkMode"] == "none"
+            docker("cp", str(DIRECTORY / "metadata.json"), name + ":/tmp/octop-metadata.json")
             docker("cp", str(DIRECTORY / "verify-in-container.py"), name + ":/tmp/octop-verify.py")
             docker("cp", str(DIRECTORY / "source-state.json"), name + ":/tmp/octop-source-state.json")
             docker("cp", str(DIRECTORY / METADATA.get('build_context', 'build-context') / "pyproject.toml"), name + ":/tmp/expected-pyproject.toml")

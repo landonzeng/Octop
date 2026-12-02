@@ -13,13 +13,25 @@ DIRECTORY = Path(__file__).resolve().parent
 METADATA = json.loads((DIRECTORY / 'metadata.json').read_text(encoding='utf-8'))
 ARCHIVE = METADATA['archive']
 TAG = METADATA['image_tag']
+# 旧交付包缺失平台字段时沿用 linux/amd64 full；显式字段必须一致。
+TARGET_OS = METADATA.get('os', 'linux')
+ARCHITECTURE = METADATA.get('architecture', 'amd64')
+PLATFORM = METADATA.get('platform', f'{TARGET_OS}/{ARCHITECTURE}')
+VARIANT = METADATA.get('variant', 'full')
+assert TARGET_OS == 'linux', f'Unsupported OS: {TARGET_OS}'
+assert ARCHITECTURE in ('amd64', 'arm64'), f'Unsupported architecture: {ARCHITECTURE}'
+assert f'{TARGET_OS}/{ARCHITECTURE}' == PLATFORM, f'Contradictory platform: {PLATFORM}'
+assert VARIANT == 'full', f'Unsupported variant: {VARIANT}'
+# 错误平台用例始终模拟相反架构，防止 ARM64 交付包产生假阳性。
+WRONG_PLATFORM = 'linux/arm64' if ARCHITECTURE == 'amd64' else 'linux/amd64'
 BASH = shutil.which("bash") if os.name != "nt" else r"C:\Program Files\Git\bin\bash.exe"
 MOCK = r'''#!/usr/bin/env bash
 # 仅记录命令并返回受控结果，绝不调用真实 Docker。
 docker() {
     printf '%s\n' "$*" >> "$MOCK_LOG"
     case "$1 $2" in
-        'version --format') echo linux/amd64 ;;
+        'version --format')
+            if [[ "${MOCK_CASE:-}" == server-wrong-platform ]]; then echo "$MOCK_WRONG_PLATFORM"; else echo "$MOCK_PLATFORM"; fi ;;
         'container inspect') [[ "${MOCK_CASE:-}" == existing-container ]] ;;
         'volume inspect') [[ "${MOCK_CASE:-}" == existing-volume ]] ;;
         'load --input') [[ "${MOCK_CASE:-}" != load-failed ]] ;;
@@ -29,7 +41,7 @@ docker() {
                 case "$4" in
                     '{{.Id}}') echo sha256:23e90376aba1a936724ce304a10ba6579740174d38f40fd53ed6bf7b6a3f6c16 ;;
                     '{{.Os}}/{{.Architecture}}')
-                        if [[ "${MOCK_CASE:-}" == wrong-platform ]]; then echo linux/arm64; else echo linux/amd64; fi ;;
+                        if [[ "${MOCK_CASE:-}" == wrong-platform ]]; then echo "$MOCK_WRONG_PLATFORM"; else echo "$MOCK_PLATFORM"; fi ;;
                     *) return 91 ;;
                 esac
             else
@@ -97,7 +109,7 @@ def run_case(root, name, changes=None, tamper=None, manifest_case=None):
     environment = dict(os.environ)
     for key in ("DATA_VOLUME", "DATA_vOLUME", "CONTAINER_NAME", "PORT"):
         environment.pop(key, None)
-    environment.update(MOCK_LOG=(case / "docker.log").as_posix(), MOCK_CASE=name, MSYS_NO_PATHCONV="1")
+    environment.update(MOCK_LOG=(case / "docker.log").as_posix(), MOCK_CASE=name, MOCK_PLATFORM=PLATFORM, MOCK_WRONG_PLATFORM=WRONG_PLATFORM, MSYS_NO_PATHCONV="1")
     result = subprocess.run([BASH, runner.as_posix(), (case / "install.sh").as_posix()], env=environment, capture_output=True, text=True, encoding="utf-8")
     log = (case / "docker.log").read_text(encoding="utf-8") if (case / "docker.log").exists() else ""
     return result, log
@@ -120,10 +132,11 @@ def main():
             ("load-failed", {}, None, False, None),
             ("missing-tag", {}, None, False, "未找到"),
             ("wrong-platform", {}, None, False, "平台不正确"),
+            ("server-wrong-platform", {}, None, False, "Docker Engine"),
             ("existing-container", {}, None, False, "已存在"),
             ("existing-volume", {}, None, False, "已存在"),
         ]
-        # 原有十三例保持不变，追加清单闸门及合法嵌套路径回归。
+        # 保留原有用例，追加服务端平台闸门、清单闸门及合法嵌套路径回归。
         manifest_cases = ("empty-manifest", "missing-tar", "missing-install", "mixed-bad-line", "blank-line", "duplicate-entry", "single-space", "parent-path", "nested-parent-path", "dot-path", "nested-dot-path", "absolute-path", "backslash-path", "nested-valid")
         cases.extend((name, {}, None, name == "nested-valid", None) for name in manifest_cases)
         for name, changes, tamper, success, expected in cases:
@@ -132,10 +145,10 @@ def main():
             assert ("run --detach" in log) == success, (name, log)
             if expected:
                 assert expected in log + result.stderr, (name, log, result.stderr)
-            if tamper or "typo" in name or (name in manifest_cases and not success):
+            if tamper or "typo" in name or name == "server-wrong-platform" or (name in manifest_cases and not success):
                 assert "load --input" not in log, (name, log)
             if success:
-                assert "--pull=never" in log and "--platform linux/amd64" in log
+                assert "--pull=never" in log and f"--platform {PLATFORM}" in log
                 assert "image inspect " + TAG in log
                 assert ARCHIVE in log
                 assert "{{.Id}}" not in log

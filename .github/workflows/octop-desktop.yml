@@ -67,9 +67,18 @@ env:
 jobs:
   # 手动桌面 platforms 筛选不影响离线交付；即使指定 attach_from_run 也重新构建。
   docker-offline:
-    name: Build offline Docker delivery (linux-amd64/full)
+    name: Build offline Docker delivery (linux-${{ matrix.arch }}/full)
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    # 使用原生双架构 runner，各交付任务独立失败且不推送镜像仓库。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     timeout-minutes: 180
     permissions:
       contents: read
@@ -85,7 +94,7 @@ jobs:
       - name: Free hosted runner disk space
         run: |
           # runner.temp 来自 runner 执行环境，因此在 step shell 中写入供后续步骤使用。
-          printf 'OFFLINE_OUTPUT_ROOT=%s/octop-offline-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          printf 'OFFLINE_OUTPUT_ROOT=%s/octop-offline-%s-%s\n' "$RUNNER_TEMP" "${{ matrix.arch }}-$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           set -euo pipefail
           df -h
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
@@ -100,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           python_path="$(uv python find 3.12)"
-          "$python_path" deploy/docker/package-offline.py --output-root "$OFFLINE_OUTPUT_ROOT"
+          "$python_path" deploy/docker/package-offline.py --arch "${{ matrix.arch }}" --output-root "$OFFLINE_OUTPUT_ROOT"
           shopt -s nullglob
           deliveries=("$OFFLINE_OUTPUT_ROOT"/*/)
           test "${#deliveries[@]}" -eq 1
@@ -112,12 +121,14 @@ jobs:
       # 不使用 Octop-* 名称，避免被现有 Release / COS 桌面发布任务收集。
       - uses: actions/upload-artifact@v7
         with:
-          name: docker-offline-linux-amd64-full-${{ github.run_id }}-${{ github.run_attempt }}
+          name: docker-offline-linux-${{ matrix.arch }}-full-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.OFFLINE_OUTPUT_ROOT }}/
             !${{ env.OFFLINE_OUTPUT_ROOT }}/**/build-artifacts/**
           if-no-files-found: error
           compression-level: 0
+          # 离线 Compose 自动读取 .env，必须随交付包上传（该文件不含凭据）。
+          include-hidden-files: true
           retention-days: 14
 
   frontend:

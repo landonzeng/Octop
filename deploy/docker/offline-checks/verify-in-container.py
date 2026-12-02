@@ -18,6 +18,16 @@ import time
 import urllib.request
 
 BASE = "http://127.0.0.1:8088"
+METADATA = json.loads(Path('/tmp/octop-metadata.json').read_text(encoding='utf-8'))
+# 旧交付包缺失平台字段时沿用 linux/amd64 full；显式字段必须一致。
+TARGET_OS = METADATA.get('os', 'linux')
+ARCHITECTURE = METADATA.get('architecture', 'amd64')
+PLATFORM = METADATA.get('platform', f'{TARGET_OS}/{ARCHITECTURE}')
+VARIANT = METADATA.get('variant', 'full')
+assert TARGET_OS == 'linux', f'Unsupported OS: {TARGET_OS}'
+assert ARCHITECTURE in ('amd64', 'arm64'), f'Unsupported architecture: {ARCHITECTURE}'
+assert f'{TARGET_OS}/{ARCHITECTURE}' == PLATFORM, f'Contradictory platform: {PLATFORM}'
+assert VARIANT == 'full', f'Unsupported variant: {VARIANT}'
 
 
 def request_json(path, body=None, token=None, method=None):
@@ -79,7 +89,14 @@ for path in root.rglob("*.py"):
 for name in ("octop.api.routers.auth_external", "octop.infra.auth.sso.providers.external", "cv2", "fastembed", "huggingface_hub", "mss", "rapidocr", "onnxruntime", "pymupdf"):
     importlib.import_module(name)
 components = json.loads(Path("/etc/octop/bundled-components.json").read_text())
-assert components["desktop"] and components["browser"]
+assert components.get("desktop") is True
+# 与镜像启动集成测试保持一致：标记为浏览器时必须有 Chromium，否则必须有 Firefox。
+if components.get("browser") is True:
+    browser_paths = ("/usr/bin/chromium", "/usr/bin/chromium-browser")
+else:
+    assert components.get("browser") is False
+    browser_paths = ("/usr/bin/firefox-esr", "/usr/bin/firefox")
+assert any(Path(path).is_file() and os.access(path, os.X_OK) for path in browser_paths), browser_paths
 # 实际 PATH Python 必须使用应用虚拟环境，并与 full + charts 锁定版本一致。
 assert sys.executable == '/app/.venv/bin/python', sys.executable
 for filename in ('pyproject.toml', 'uv.lock'):

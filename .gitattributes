@@ -7,3 +7,5 @@ fnos/*/cmd/* text eol=lf
 fnos/native/app/bin/* text eol=lf
 # Git hooks run through sh, including Git for Windows.
 .githooks/* text eol=lf
+# 离线模板原样进入交付包，Windows 检出也必须保留 UTF-8/LF。
+deploy/docker/docker-compose.offline.yml text eol=lf

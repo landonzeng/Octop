@@ -30,7 +30,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-root', default='D:/ReleasePackages/Octop/Linux' if os.name == 'nt' else None)
     parser.add_argument('--base-image', help='可选本地派生基础镜像；省略时使用仓库 Dockerfile 构建 full')
+    # 目标架构贯穿构建、归档、安装与运行验证；兼容原 amd64 默认行为。
+    parser.add_argument('--arch', choices=('amd64', 'arm64'), default='amd64', help='离线镜像目标架构（默认 amd64）')
     args = parser.parse_args()
+    platform = f'linux/{args.arch}'
     if not args.output_root:
         parser.error('非 Windows 平台请显式传入 --output-root')
     output_root = args.output_root
@@ -44,8 +47,11 @@ def main():
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
     lock = tomllib.loads((ROOT / 'uv.lock').read_text(encoding='utf-8'))
     matplotlib_version = next(item['version'] for item in lock['package'] if item['name'] == 'matplotlib')
-    tag = f'octop:{version}-full-amd64-{stamp}'
-    archive = f'octop-{version}-full-amd64-matplotlib.tar'
+    tag = f'octop:{version}-full-{args.arch}-{stamp}'
+    archive = f'octop-{version}-full-{args.arch}-matplotlib.tar'
+    # 在镜像检查前写入目标平台，失败现场也保留预期架构。
+    metadata = {'image_tag': tag, 'archive': archive, 'os': 'linux', 'architecture': args.arch, 'platform': platform, 'variant': 'full'}
+    write_json(directory / 'metadata.json', metadata)
     commands = []
 
     def run(name, command, cwd=ROOT, env=None):
@@ -67,8 +73,8 @@ def main():
     hashes = {name: digest(ROOT / name) for name in tracked if (ROOT / name).is_file()}
     # 只有显式指定基础镜像才派生；FROM 固定不可变 ID，避免本地标签漂移。
     base = json.loads(output('docker', 'image', 'inspect', args.base_image))[0] if args.base_image else None
-    if base:
-        assert base['Os'] == 'linux' and base['Architecture'] == 'amd64'
+    if base and (base['Os'] != 'linux' or base['Architecture'] != args.arch):
+        raise RuntimeError(f'基础镜像平台必须为 {platform}，实际为 {base["Os"]}/{base["Architecture"]}')
     context = directory / 'build-artifacts' / 'build-context'
     context.mkdir(parents=True)
     (context / '.dockerignore').write_text('dashboard/\n' if base else 'dashboard/node_modules/\ndashboard/dist/\n', encoding='utf-8', newline='\n')
@@ -114,14 +120,26 @@ RUN python -c "import matplotlib; assert matplotlib.__version__ == '{matplotlib_
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(context / name, target)
     (context / 'Dockerfile').write_text(dockerfile, encoding='utf-8', newline='\n')
-    run('build', ['docker', 'build', '--pull=false', '--platform', 'linux/amd64', '--build-arg', 'OCTOP_IMAGE_VARIANT=full', '-t', tag, '-f', context / 'Dockerfile', context])
-    metadata = {'image_tag': tag, 'archive': archive, 'version': version, 'matplotlib_version': matplotlib_version, 'build_context': 'build-artifacts/build-context', 'build_method': 'derived-image' if base else 'repository-dockerfile-full', 'base_image': args.base_image, 'base_image_id': base['Id'] if base else None, 'source_state': 'source-state.json', 'verification_run': stamp}
+    run('build', ['docker', 'build', '--pull=false', '--platform', platform, '--build-arg', 'OCTOP_IMAGE_VARIANT=full', '-t', tag, '-f', context / 'Dockerfile', context])
+    metadata = {**metadata, 'image_tag': tag, 'archive': archive, 'version': version, 'matplotlib_version': matplotlib_version, 'build_context': 'build-artifacts/build-context', 'build_method': 'derived-image' if base else 'repository-dockerfile-full', 'base_image': args.base_image, 'base_image_id': base['Id'] if base else None, 'source_state': 'source-state.json', 'verification_run': stamp}
     write_json(directory / 'metadata.json', metadata)
     template = (SCRIPTS / 'install-offline.sh').read_text(encoding='utf-8')
-    (directory / 'install.sh').write_text(template.replace('@IMAGE_TAG@', tag).replace('@IMAGE_ARCHIVE@', archive).replace('@RUN_ID@', stamp), encoding='utf-8', newline='\n')
+    (directory / 'install.sh').write_text(template.replace('@IMAGE_TAG@', tag).replace('@IMAGE_ARCHIVE@', archive).replace('@IMAGE_PLATFORM@', platform).replace('@RUN_ID@', stamp), encoding='utf-8', newline='\n')
     for name in ('verify-runtime.py', 'verify-in-container.py', 'verify-archive.py', 'verify-installer-fix.py'):
         text = (SCRIPTS / 'offline-checks' / name).read_text(encoding='utf-8')
         (directory / name).write_text(text, encoding='utf-8', newline='\n')
+    # 独立离线 Compose 与无凭据变量文件随包交付，并纳入最终校验清单。
+    shutil.copyfile(SCRIPTS / 'docker-compose.offline.yml', directory / 'docker-compose.yml')
+    (directory / '.env').write_text(
+        '# 升级时保留原 .env 的数据目录、端口和监听地址，不要盲目覆盖；一起核对并更新镜像标签和平台。\n'
+        '# 此文件仅含 Compose 部署参数，不存放密钥或密码。\n'
+        f'OCTOP_IMAGE={tag}\n'
+        f'OCTOP_PLATFORM={platform}\n'
+        'OCTOP_DATA_DIR=/data/octopData\n'
+        'OCTOP_HOST_PORT=8088\n'
+        'OCTOP_LISTEN_ADDRESS=0.0.0.0\n',
+        encoding='utf-8', newline='\n',
+    )
     run('save', ['docker', 'save', '--output', directory / archive, tag])
     run('load', ['docker', 'load', '--input', directory / archive])
     run('archive', [sys.executable, directory / 'verify-archive.py'])

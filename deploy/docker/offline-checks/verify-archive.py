@@ -10,6 +10,15 @@ DIRECTORY = Path(__file__).resolve().parent
 PREVIOUS = json.loads((DIRECTORY / 'metadata.json').read_text(encoding='utf-8'))
 ARCHIVE = DIRECTORY / PREVIOUS['archive']
 TAG = PREVIOUS['image_tag']
+# 旧交付包缺失平台字段时沿用 linux/amd64 full；显式字段必须一致。
+TARGET_OS = PREVIOUS.get('os', 'linux')
+ARCHITECTURE = PREVIOUS.get('architecture', 'amd64')
+PLATFORM = PREVIOUS.get('platform', f'{TARGET_OS}/{ARCHITECTURE}')
+VARIANT = PREVIOUS.get('variant', 'full')
+assert TARGET_OS == 'linux', f'Unsupported OS: {TARGET_OS}'
+assert ARCHITECTURE in ('amd64', 'arm64'), f'Unsupported architecture: {ARCHITECTURE}'
+assert f'{TARGET_OS}/{ARCHITECTURE}' == PLATFORM, f'Contradictory platform: {PLATFORM}'
+assert VARIANT == 'full', f'Unsupported variant: {VARIANT}'
 
 
 def sha256_stream(stream):
@@ -21,7 +30,7 @@ def sha256_stream(stream):
 
 
 inspect = json.loads(subprocess.check_output(["docker", "image", "inspect", TAG], text=True, encoding="utf-8"))[0]
-assert inspect["Os"] == "linux" and inspect["Architecture"] == "amd64"
+assert inspect["Os"] == TARGET_OS and inspect["Architecture"] == ARCHITECTURE, inspect
 with ARCHIVE.open("rb") as stream:
     archive_hash = sha256_stream(stream)
 with tarfile.open(ARCHIVE, "r:") as archive:
@@ -39,7 +48,7 @@ with tarfile.open(ARCHIVE, "r:") as archive:
     # 本地 image ID 随镜像存储而异；核验归档配置摘要和导入镜像的有序层内容。
     assert entry["Config"] in (config_id[7:] + ".json", "blobs/sha256/" + config_id[7:])
     assert config["rootfs"]["diff_ids"] == inspect["RootFS"]["Layers"]
-    assert config["os"] == "linux" and config["architecture"] == "amd64"
+    assert config["os"] == TARGET_OS and config["architecture"] == ARCHITECTURE, config
     assert len(entry["Layers"]) == len(config["rootfs"]["diff_ids"])
     layers = []
     for name, expected in zip(entry["Layers"], config["rootfs"]["diff_ids"]):
@@ -56,13 +65,13 @@ with tarfile.open(ARCHIVE, "r:") as archive:
             with archive.extractfile(member) as stream:
                 sha256_stream(stream)
 
-metadata = {"image_tag": TAG, "image_id": inspect["Id"], "os": inspect["Os"], "architecture": inspect["Architecture"], "variant": "full", "version": PREVIOUS['version'], "image_size_bytes": inspect["Size"], "archive": ARCHIVE.name, "archive_format": "uncompressed docker save tar", "archive_size_bytes": ARCHIVE.stat().st_size, "archive_sha256": archive_hash, "archive_full_read_verified": True, "manifest_verified": True, "layers": layers, "requires_preinstalled_docker_engine": True, "includes_docker_engine": False, "llm_provider_access_required_for_inference": True}
+metadata = {"image_tag": TAG, "image_id": inspect["Id"], "os": TARGET_OS, "architecture": ARCHITECTURE, "platform": PLATFORM, "variant": VARIANT, "version": PREVIOUS['version'], "image_size_bytes": inspect["Size"], "archive": ARCHIVE.name, "archive_format": "uncompressed docker save tar", "archive_size_bytes": ARCHIVE.stat().st_size, "archive_sha256": archive_hash, "archive_full_read_verified": True, "manifest_verified": True, "layers": layers, "requires_preinstalled_docker_engine": True, "includes_docker_engine": False, "llm_provider_access_required_for_inference": True}
 # 保留修复包溯源信息；image_id 仅记录生成主机观察值，不能用于跨主机安装断言。
 previous_metadata = PREVIOUS
 metadata = {**previous_metadata, **metadata}
 metadata["image_config_digest"] = config_id
 metadata["image_id_usage"] = "build-host observation only; not a portable installation identity"
-metadata["installation_validation"] = "checksums.sha256 including archive; loaded tag exists; linux/amd64"
+metadata["installation_validation"] = f"checksums.sha256 including archive; loaded tag exists; {PLATFORM}"
 for key in ("build_method", "base_image", "base_image_id", "source_state", "verification_run"):
     metadata[key] = previous_metadata[key]
 # 仓库 full 构建没有业务基础镜像；派生路径只核验已记录的不可变 ID。
