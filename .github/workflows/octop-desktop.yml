@@ -73,8 +73,6 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
-    env:
-      OFFLINE_OUTPUT_ROOT: ${{ runner.temp }}/octop-offline-${{ github.run_id }}-${{ github.run_attempt }}
     defaults:
       run:
         shell: bash
@@ -86,6 +84,8 @@ jobs:
       # 仅清理 GitHub 托管 runner 的预装工具，为 full 镜像及离线归档释放空间。
       - name: Free hosted runner disk space
         run: |
+          # runner.temp 来自 runner 执行环境，因此在 step shell 中写入供后续步骤使用。
+          printf 'OFFLINE_OUTPUT_ROOT=%s/octop-offline-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           set -euo pipefail
           df -h
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
