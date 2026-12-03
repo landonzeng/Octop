@@ -1,8 +1,7 @@
 name: Octop Desktop Package
 
 # 正式发版：Auto Tag 在打 v* 后与 Release / Docker Publish 一并 dispatch。
-# 每个原生 runner 打便携 zip + Electron 安装包，upsert 到同一 GitHub Release，
-# 再上传到 COS octop/release/<version>/。
+# 每个原生 runner 打便携 zip + Electron 安装包，upsert 到同一 GitHub Release。
 # 手工补包：workflow_dispatch + release_tag（不必跑在 v* ref 上）。
 # attach_from_run 只挂已有 artifact、不重打。
 #
@@ -118,7 +117,7 @@ jobs:
           sha256sum --check --strict checksums.sha256
 
       # 排除构建上下文，保留所有校验清单引用文件及验证报告；下载解压后执行 bash install.sh。
-      # 独立命名供 Release 单独解压封装，仍不进入 COS 桌面上传范围。
+      # 独立命名供 GitHub Release 单独解压封装。
       - uses: actions/upload-artifact@v7
         with:
           name: docker-offline-linux-${{ matrix.arch }}-full-${{ github.run_id }}-${{ github.run_attempt }}
@@ -438,8 +437,6 @@ jobs:
   release:
     name: Attach packages to GitHub Release
     needs: [package, docker-offline]
-    outputs:
-      tag: ${{ steps.rel.outputs.tag }}
     # 正常发布必须两类构建成功；仅 attach_from_run 允许跳过构建并复用产物。
     if: >-
       always() &&
@@ -477,7 +474,7 @@ jobs:
           if [[ -z "$tag" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag="${GITHUB_REF_NAME}"
           fi
-          # 标签会传给后续 COS 路径插值，只允许安全版本字符，拒绝空白及 shell 元字符。
+          # GitHub Release 标签只允许安全版本字符，拒绝空白及 shell 元字符。
           if [[ ! "$tag" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
             echo "Need a safe version tag matching ^v[0-9][0-9A-Za-z._+-]*$ (run on a version tag, or pass release_tag)." >&2
             exit 1
@@ -710,20 +707,3 @@ jobs:
           fail_on_unmatched_files: true
           # Upsert: works whether Release workflow already created the release.
           generate_release_notes: false
-
-  upload-cos:
-    name: Upload desktop packages to COS
-    needs: release
-    # attach_from_run skips the package jobs. A plain success check then skips
-    # this reusable workflow even after the release job itself succeeded.
-    if: ${{ always() && needs.release.result == 'success' }}
-    uses: ./.github/workflows/upload-release-cos.yml
-    with:
-      tag: ${{ needs.release.outputs.tag }}
-      patterns: "Octop-portable-*,Octop-desktop-*"
-    secrets:
-      RELEASE_COS_SECRET_ID: ${{ secrets.RELEASE_COS_SECRET_ID }}
-      RELEASE_COS_SECRET_KEY: ${{ secrets.RELEASE_COS_SECRET_KEY }}
-      RELEASE_COS_BUCKET: ${{ secrets.RELEASE_COS_BUCKET }}
-      RELEASE_COS_REGION: ${{ secrets.RELEASE_COS_REGION }}
-      RELEASE_COS_ENDPOINT: ${{ secrets.RELEASE_COS_ENDPOINT }}
