@@ -729,3 +729,375 @@ def test_installer_self_check_uses_real_bash_with_mock_docker(tmp_path, arch):
         assert report["cases"][case]["exit_code"] != 0
         assert report["cases"][case]["docker_run_called"] is False
     assert report["cases"]["manifest-id-accepted"]["docker_run_called"] is True
+
+
+@pytest.fixture
+def release_splitter():
+    """从真实工作流提取并执行内联 Python，不在测试中复制封装实现。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        step
+        for step in workflow["jobs"]["release"]["steps"]
+        if step.get("name") == "Split offline Docker release assets"
+    )
+    script = step["run"].split("python3 <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    namespace = {"__name__": "workflow_test"}
+    exec(compile(script, "octop-desktop.yml:inline-python", "exec"), namespace)
+    return namespace["package_release"]
+
+
+def _release_delivery(source, arch, attempt=1):
+    """创建包含隐藏配置、内部摘要、报告和镜像的真实交付目录。"""
+    directory = source / f"docker-offline-linux-{arch}-full-123-{attempt}" / f"delivery-{arch}"
+    directory.mkdir(parents=True)
+    contents = {
+        ".env": f"OCTOP_PLATFORM=linux/{arch}\n".encode(),
+        "metadata.json": json.dumps(
+            {"version": "1.2.3b8", "architecture": arch, "variant": "full"}
+        ).encode(),
+        "image.tar": bytes(range(256)) * 40,
+        "install.sh": b"#!/bin/bash\n",
+        "docker-compose.yml": b"services: {}\n",
+        "reports/verification.json": b'{"passed": true}\n',
+    }
+    for name, data in contents.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    contents["checksums.sha256"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents.items()
+    ).encode()
+    (directory / "checksums.sha256").write_bytes(contents["checksums.sha256"])
+    return directory, contents
+
+
+def test_release_streaming_parts_reassemble_complete_dual_archives(tmp_path, release_splitter):
+    """用小阈值执行双架构封装，实际重组校验两级摘要和完整内部交付内容。"""
+    source, output = tmp_path / "source", tmp_path / "assets"
+    fixtures = {arch: _release_delivery(source, arch) for arch in ("amd64", "arm64")}
+    release_splitter(source, output, limit=777)
+    assert list(source.iterdir()) == []
+    for arch, (directory, contents) in fixtures.items():
+        name = f"octop-docker-offline-linux-{arch}-full-1.2.3b8.tar"
+        parts = sorted(output.glob(f"{name}.part[0-9][0-9][0-9][0-9]"))
+        assert len(parts) > 1
+        assert [part.name for part in parts] == [
+            f"{name}.part{number:04d}" for number in range(1, len(parts) + 1)
+        ]
+        assert all(part.stat().st_size == 777 for part in parts[:-1])
+        assert 0 < parts[-1].stat().st_size <= 777
+        lines = (output / f"{name}.parts.sha256").read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            f"{hashlib.sha256(part.read_bytes()).hexdigest()}  {part.name}" for part in parts
+        ]
+        data = b"".join(part.read_bytes() for part in parts)
+        assert (output / f"{name}.sha256").read_text(encoding="utf-8") == (
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+        )
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            actual = {
+                member.name.removeprefix(directory.name + "/"): archive.extractfile(member).read()
+                for member in archive.getmembers()
+                if member.isfile()
+            }
+        assert actual == contents
+        for line in actual["checksums.sha256"].decode().splitlines():
+            expected, relative = line.split("  ", 1)
+            assert hashlib.sha256(actual[relative]).hexdigest() == expected
+        instructions = (output / f"{name}.重组说明.txt").read_text(encoding="utf-8")
+        assert "完整离线交付重组说明" in instructions
+        assert f"cat {name}.part[0-9][0-9][0-9][0-9] > {name}" in instructions
+        assert f"sha256sum --check {name}.sha256" in instructions
+        assert "sha256sum --check --strict checksums.sha256" in instructions
+    assert not list(output.glob("*.tar"))
+    assert all(path.is_file() for path in output.iterdir())
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("count", [0, 2])
+def test_release_rejects_missing_or_duplicate_artifacts(tmp_path, release_splitter, arch, count):
+    """每架构零份或多个运行尝试必须失败，且不可留下任何可上传分片。"""
+    source, output = tmp_path / "source", tmp_path / "assets"
+    for target in ("amd64", "arm64"):
+        for attempt in range(count if target == arch else 1):
+            _release_delivery(source, target, attempt)
+    with pytest.raises(ValueError, match=f"{arch} 必须恰有一份 artifact，实际 {count} 份"):
+        release_splitter(source, output, limit=777)
+    assert not output.exists()
+    assert len(list(source.iterdir())) == count + 1
+
+
+def test_release_stream_failure_cleans_all_partial_outputs(tmp_path, monkeypatch, release_splitter):
+    """第二架构写入后失败时清理所有暂存分片，保留既有桌面附件。"""
+    source, output = tmp_path / "source", tmp_path / "assets"
+    for arch in ("amd64", "arm64"):
+        _release_delivery(source, arch)
+    output.mkdir()
+    desktop = output / "Octop-desktop.zip"
+    desktop.write_bytes(b"desktop")
+    original = tarfile.TarFile.add
+
+    def fail_second(self, name, *args, **kwargs):
+        """让第二架构真实写入 TAR 后抛错，验证 finally 和暂存目录清理。"""
+        result = original(self, name, *args, **kwargs)
+        if Path(name).name == "delivery-arm64":
+            raise OSError("模拟磁盘写入失败")
+        return result
+
+    monkeypatch.setattr(tarfile.TarFile, "add", fail_second)
+    with pytest.raises(OSError, match="模拟磁盘写入失败"):
+        release_splitter(source, output, limit=777)
+    assert list(output.iterdir()) == [desktop]
+    assert desktop.read_bytes() == b"desktop"
+    assert not list(tmp_path.glob("docker-release-*"))
+    assert not list(source.glob("*amd64*"))
+    assert len(list(source.glob("*arm64*"))) == 1
+
+
+def test_release_workflow_requires_desktop_and_docker_from_same_run():
+    """锁定发布依赖、复用跳过、下载隔离和 COS 范围，避免契约退化。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
+    )
+    jobs = workflow["jobs"]
+    release = jobs["release"]
+    assert release["needs"] == ["package", "docker-offline"]
+    assert "github.event.inputs.attach_from_run == ''" in jobs["docker-offline"]["if"]
+    condition = release["if"]
+    assert (
+        "needs.package.result == 'success' && needs.docker-offline.result == 'success'" in condition
+    )
+    assert "github.event.inputs.attach_from_run != ''" in condition
+    assert "needs.docker-offline.result == 'skipped'" in condition
+    downloads = [
+        step["with"]
+        for step in release["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    ]
+    desktop, docker = downloads
+    desktop_guard = next(
+        step for step in release["steps"] if step.get("name") == "Require desktop release assets"
+    )
+    assert 'test "${#desktop_assets[@]}" -gt 0' in desktop_guard["run"]
+    assert 'test -f "$asset"' in desktop_guard["run"]
+    assert release["steps"].index(desktop_guard) < next(
+        index
+        for index, step in enumerate(release["steps"])
+        if step.get("name") == "Download offline Docker deliveries"
+    )
+    assert desktop == {
+        "pattern": "Octop-*",
+        "path": "release-assets",
+        "merge-multiple": True,
+        "skip-decompress": True,
+        "repository": "${{ github.repository }}",
+        "run-id": "${{ github.event.inputs.attach_from_run || github.run_id }}",
+        "github-token": "${{ secrets.GITHUB_TOKEN }}",
+    }
+    assert docker == {
+        "pattern": "docker-offline-linux-*-full-*",
+        "path": "docker-release-source",
+        "merge-multiple": False,
+        "repository": desktop["repository"],
+        "run-id": desktop["run-id"],
+        "github-token": desktop["github-token"],
+    }
+    # PyYAML 的 YAML 1.1 将 on 解析为 True，兼容两种加载行为。
+    dispatch = workflow.get("on", workflow.get(True))["workflow_dispatch"]
+    assert dispatch["inputs"]["platforms"]["default"] == "all"
+    assert jobs["upload-cos"]["with"]["patterns"] == "Octop-portable-*,Octop-desktop-*"
+    script = next(
+        step["run"]
+        for step in release["steps"]
+        if step.get("name") == "Split offline Docker release assets"
+    )
+    assert "limit=1_900_000_000" in script
+    assert 'mode="w|"' in script
+
+
+def test_release_cleanup_only_removes_hosted_sdks_before_docker_download():
+    """下载大体积 Docker 产物前，只清理既有构建任务同款预装 SDK 并报告磁盘。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["release"]["steps"]
+    cleanup = next(
+        step for step in steps if step.get("name") == "Free hosted release runner disk space"
+    )
+    download = next(
+        step for step in steps if step.get("name") == "Download offline Docker deliveries"
+    )
+    assert steps.index(cleanup) < steps.index(download)
+    assert cleanup["run"].splitlines() == [
+        "set -euo pipefail",
+        "df -h",
+        "sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet",
+        "df -h",
+    ]
+
+
+@pytest.mark.parametrize("available_delta", [-1, 0])
+def test_release_disk_gate_uses_real_sizes_before_streaming(
+    tmp_path, monkeypatch, release_splitter, capsys, available_delta
+):
+    """依据真实非等大目录校验空间边界；不足时保留所有源及桌面附件。"""
+    source, output = tmp_path / "source", tmp_path / "assets"
+    directories = [_release_delivery(source, arch)[0] for arch in ("amd64", "arm64")]
+    (directories[1] / "extra.bin").write_bytes(b"x" * 8192)
+    sizes = [
+        sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
+        for directory in directories
+    ]
+    overhead = sum(
+        (1 + len(list(directory.rglob("*")))) * 4096 + 10240 for directory in directories
+    )
+    required = max(sizes) + overhead + 1024**3
+    output.mkdir()
+    desktop = output / "Octop-desktop.zip"
+    desktop.write_bytes(b"desktop")
+    usage = shutil.disk_usage(tmp_path)
+    calls = []
+
+    def disk_usage(path):
+        """记录空间检查发生的位置，返回精确边界而不分配大文件。"""
+        calls.append(path)
+        return usage._replace(free=required + available_delta)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    if available_delta < 0:
+        with pytest.raises(ValueError, match=f"磁盘空间不足：需要额外 {required} bytes"):
+            release_splitter(source, output, limit=777)
+        assert all(directory.is_dir() for directory in directories)
+        assert list(output.iterdir()) == [desktop]
+        assert not list(tmp_path.glob("docker-release-*"))
+    else:
+        release_splitter(source, output, limit=777)
+        assert list(source.iterdir()) == []
+        assert list(output.glob("*.part0001"))
+    assert calls == [output.parent]
+    assert desktop.read_bytes() == b"desktop"
+    report = capsys.readouterr().out
+    assert f"源目录总大小={sum(sizes)} bytes，最大单架构={max(sizes)} bytes" in report
+    assert f"预计额外空间（含余量）={required} bytes" in report
+
+
+@pytest.mark.parametrize("from_ref", [False, True])
+@pytest.mark.parametrize(
+    ("tag", "accepted"),
+    [
+        ("v1.0.3b8", True),
+        ("v1.0.3-rc.1+build_8", True),
+        ("", True),
+        ('v1.0.3b8"; touch injected; #', False),
+        ("v1.0.3b8$(touch injected)", False),
+        ("v1.0.3b8`touch injected`", False),
+        ("v1.0.3b8;touch injected", False),
+        ("v1.0.3b8\ntag=injected", False),
+        ("v1.0.3b8\r", False),
+        ("v1.0.3b8 ", False),
+        ("v1.0.3b8\t", False),
+        ("v1.0.3b8/path", False),
+        ("version", False),
+        ("v", False),
+        ("1.0.3b8", False),
+    ],
+)
+def test_release_tag_is_passed_as_environment_not_shell_source(tmp_path, tag, accepted, from_ref):
+    """真实 Bash 校验输入及 ref 回退：安全版本通过，恶意文本拒绝且不执行。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
+    )
+    step = next(step for step in workflow["jobs"]["release"]["steps"] if step.get("id") == "rel")
+    assert step["env"] == {"RELEASE_TAG": "${{ github.event.inputs.release_tag }}"}
+    assert "${{" not in step["run"]
+    bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash")
+    if not bash or not Path(bash).is_file():
+        pytest.skip("宿主未安装 Git Bash 或原生 Bash，不使用 WSL")
+    result = subprocess.run(
+        [bash, "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "RELEASE_TAG": "" if from_ref else tag,
+            "GITHUB_REF": f"refs/tags/{tag or 'v1.0.3b8'}" if from_ref else "refs/tags/v1.0.3b8",
+            "GITHUB_REF_NAME": tag or "v1.0.3b8",
+            "GITHUB_OUTPUT": (tmp_path / "output").as_posix(),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if accepted:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "output").read_text() == f"tag={tag or 'v1.0.3b8'}\n"
+    else:
+        assert result.returncode != 0
+        assert "Need a safe version tag" in result.stderr
+        assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "injected").exists()
+
+
+@pytest.mark.parametrize(
+    ("tag", "existing", "status", "expected"),
+    [
+        ("v1.0.3b8", True, None, "true"),
+        ("v1.0.3b8", False, None, "false"),
+        ("v1.0.3", True, None, "true"),
+        ("v1.0.3", False, None, "false"),
+        ("v1.0.3b8", True, 404, "true"),
+        ("v1.0.3b8", False, 404, "false"),
+        ("v1.0.3", True, 404, "true"),
+        ("v1.0.3b8", None, 404, "true"),
+        ("v1.0.3-rc.1", None, 404, "true"),
+        ("v1.0.3", None, 404, "false"),
+        ("v1.0.3b8", None, 403, None),
+    ],
+)
+def test_release_preserves_existing_prerelease_and_detects_new_beta(
+    tag, existing, status, expected
+):
+    """执行真实 JavaScript：已有属性优先，仅新建按版本识别，权限错误不可吞掉。"""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["release"]["steps"]
+    step = next(step for step in steps if step.get("id") == "release_status")
+    assert step["env"] == {"RELEASE_TAG": "${{ steps.rel.outputs.tag }}"}
+    assert "${{" not in step["with"]["script"]
+    upload = next(step for step in steps if step.get("name") == "Upload to GitHub Release")
+    assert upload["with"]["prerelease"] == "${{ steps.release_status.outputs.prerelease }}"
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("宿主没有 Node.js，无法执行工作流 JavaScript")
+    harness = """
+    const context = { repo: { owner: 'fixture', repo: 'fixture' } };
+    const core = { setOutput: (key, value) => console.log(`${key}=${value}`) };
+    const github = { rest: { repos: { getReleaseByTag: async ({tag}) => {
+      if (tag !== process.env.RELEASE_TAG) throw new Error('标签未安全传入');
+      if (process.env.STATUS) throw Object.assign(new Error('API failure'), {status: Number(process.env.STATUS)});
+      return {data: {prerelease: process.env.EXISTING === 'true'}};
+    } } }, paginate: async () => process.env.EXISTING === 'none' ? []
+      : [{tag_name: process.env.RELEASE_TAG, prerelease: process.env.EXISTING === 'true'}] };
+    """
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", harness + step["with"]["script"]],
+        env={
+            **os.environ,
+            "RELEASE_TAG": tag,
+            "STATUS": str(status or ""),
+            "EXISTING": str(existing).lower(),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    if expected is None:
+        assert result.returncode != 0
+        assert "API failure" in result.stderr
+        assert not result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == f"prerelease={expected}"

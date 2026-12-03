@@ -65,10 +65,10 @@ env:
   PBS_PY: "3.12.12"
 
 jobs:
-  # 手动桌面 platforms 筛选不影响离线交付；即使指定 attach_from_run 也重新构建。
+  # 手动桌面 platforms 筛选不影响离线交付；attach_from_run 复用同一次运行的双架构产物。
   docker-offline:
     name: Build offline Docker delivery (linux-${{ matrix.arch }}/full)
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name == 'workflow_dispatch' && github.event.inputs.attach_from_run == '') || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ${{ matrix.runner }}
     # 使用原生双架构 runner，各交付任务独立失败且不推送镜像仓库。
     strategy:
@@ -118,7 +118,7 @@ jobs:
           sha256sum --check --strict checksums.sha256
 
       # 排除构建上下文，保留所有校验清单引用文件及验证报告；下载解压后执行 bash install.sh。
-      # 不使用 Octop-* 名称，避免被现有 Release / COS 桌面发布任务收集。
+      # 独立命名供 Release 单独解压封装，仍不进入 COS 桌面上传范围。
       - uses: actions/upload-artifact@v7
         with:
           name: docker-offline-linux-${{ matrix.arch }}-full-${{ github.run_id }}-${{ github.run_attempt }}
@@ -439,14 +439,20 @@ jobs:
 
   release:
     name: Attach packages to GitHub Release
-    needs: package
+    needs: [package, docker-offline]
     outputs:
       tag: ${{ steps.rel.outputs.tag }}
-    # always(): still run when package was skipped (attach_from_run rebuild skip).
+    # 正常发布必须两类构建成功；仅 attach_from_run 允许跳过构建并复用产物。
     if: >-
       always() &&
       !cancelled() &&
-      (needs.package.result == 'success' || needs.package.result == 'skipped') &&
+      (
+        (needs.package.result == 'success' && needs.docker-offline.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+         github.event.inputs.attach_from_run != '' &&
+         (needs.package.result == 'success' || needs.package.result == 'skipped') &&
+         (needs.docker-offline.result == 'success' || needs.docker-offline.result == 'skipped'))
+      ) &&
       (
         (github.event_name == 'workflow_dispatch' &&
          github.event.inputs.attach_from_run != '') ||
@@ -465,14 +471,17 @@ jobs:
     steps:
       - name: Resolve release tag
         id: rel
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.release_tag }}"
+          tag="$RELEASE_TAG"
           if [[ -z "$tag" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag="${GITHUB_REF_NAME}"
           fi
-          if [[ "$tag" != v* ]]; then
-            echo "Need a v* tag (run on a version tag, or pass release_tag)." >&2
+          # 标签会传给后续 COS 路径插值，只允许安全版本字符，拒绝空白及 shell 元字符。
+          if [[ ! "$tag" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
+            echo "Need a safe version tag matching ^v[0-9][0-9A-Za-z._+-]*$ (run on a version tag, or pass release_tag)." >&2
             exit 1
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
@@ -490,6 +499,173 @@ jobs:
           run-id: ${{ github.event.inputs.attach_from_run || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Require desktop release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          desktop_assets=(release-assets/Octop-*)
+          test "${#desktop_assets[@]}" -gt 0
+          for asset in "${desktop_assets[@]}"; do test -f "$asset"; done
+
+      # 仅删除托管 runner 的无关预装 SDK，不触碰工作区、临时产物或构建工具。
+      - name: Free hosted release runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          df -h
+
+      # Docker 使用默认解压且保留 artifact 边界，拒绝同架构多个 attempt 的歧义。
+      - name: Download offline Docker deliveries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: docker-offline-linux-*-full-*
+          path: docker-release-source
+          merge-multiple: false
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.inputs.attach_from_run || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Split offline Docker release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import hashlib
+          import json
+          import re
+          import shutil
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          class PartWriter:
+              """将外层 TAR 流按固定字节数写入四位序号分片，同时计算两级摘要。"""
+
+              def __init__(self, directory, name, limit):
+                  """初始化目标、分片上限和摘要，不创建完整 TAR 文件。"""
+                  self.directory = directory
+                  self.name = name
+                  self.limit = limit
+                  self.total_hash = hashlib.sha256()
+                  self.parts = []
+                  self.file = None
+                  self.size = 0
+
+              def write(self, data):
+                  """消费有界 TAR 数据块，跨片时关闭旧片并记录摘要。"""
+                  view = memoryview(data)
+                  length = len(view)
+                  while view:
+                      if self.file is None:
+                          number = len(self.parts) + 1
+                          if number > 9999:
+                              raise ValueError("分片数量超过四位序号上限")
+                          self.path = self.directory / f"{self.name}.part{number:04d}"
+                          self.file = self.path.open("xb")
+                          self.part_hash = hashlib.sha256()
+                          self.size = 0
+                      chunk = view[:self.limit - self.size]
+                      self.file.write(chunk)
+                      self.part_hash.update(chunk)
+                      self.total_hash.update(chunk)
+                      self.size += len(chunk)
+                      view = view[len(chunk):]
+                      if self.size == self.limit:
+                          self.close()
+                  return length
+
+              def close(self):
+                  """关闭当前分片并保存摘要；重复调用不会生成空片。"""
+                  if self.file is not None:
+                      self.file.close()
+                      self.parts.append(f"{self.part_hash.hexdigest()}  {self.path.name}\n")
+                      self.file = None
+
+          def package_release(source, output, limit=1_900_000_000):
+              """校验双架构唯一性，顺序流式封装并清理源；全部成功后才公开附件。"""
+              if not 0 < limit < 2**31:
+                  raise ValueError("分片必须小于 2 GiB")
+              deliveries = []
+              for arch in ("amd64", "arm64"):
+                  artifacts = sorted(source.glob(f"docker-offline-linux-{arch}-full-*"))
+                  if len(artifacts) != 1 or not artifacts[0].is_dir():
+                      raise ValueError(f"{arch} 必须恰有一份 artifact，实际 {len(artifacts)} 份")
+                  children = list(artifacts[0].iterdir())
+                  if len(children) != 1 or not children[0].is_dir():
+                      raise ValueError(f"{arch} 必须恰有一个完整交付目录")
+                  delivery = children[0]
+                  metadata = json.loads((delivery / "metadata.json").read_text(encoding="utf-8"))
+                  version = metadata["version"]
+                  if (metadata["architecture"] != arch or metadata["variant"] != "full"
+                          or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version)):
+                      raise ValueError(f"{arch} 交付元数据不匹配")
+                  deliveries.append((arch, version, artifacts[0], delivery))
+              # 实测文件逻辑大小；顺序封装并删除源时，峰值额外空间为最大单架构。
+              sizes = []
+              overhead = 0
+              for _, _, _, delivery in deliveries:
+                  entries = [delivery, *delivery.rglob("*")]
+                  sizes.append(sum(path.stat().st_size for path in entries if path.is_file()))
+                  # 预留 TAR/PAX 头、块对齐、清单及流结束填充，不假定镜像能压缩。
+                  overhead += len(entries) * 4096 + 10240
+              required = max(sizes) + overhead + 1024**3
+              free = shutil.disk_usage(output.parent).free
+              print(f"Docker 源目录总大小={sum(sizes)} bytes，最大单架构={max(sizes)} bytes，"
+                    f"预计额外空间（含余量）={required} bytes，可用={free} bytes", flush=True)
+              if free < required:
+                  raise ValueError(f"Release 封装磁盘空间不足：需要额外 {required} bytes，"
+                                   f"当前可用 {free} bytes；请释放空间后重试")
+              output.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(prefix="docker-release-", dir=output.parent) as temp:
+                  stage = Path(temp)
+                  for arch, version, artifact, delivery in deliveries:
+                      name = f"octop-docker-offline-linux-{arch}-full-{version}.tar"
+                      writer = PartWriter(stage, name, limit)
+                      try:
+                          with tarfile.open(fileobj=writer, mode="w|") as archive:
+                              # 递归加入整个目录，包括隐藏 .env、内部清单及其引用的全部文件。
+                              archive.add(delivery, arcname=delivery.name)
+                      finally:
+                          writer.close()
+                      (stage / f"{name}.parts.sha256").write_text(
+                          "".join(writer.parts), encoding="utf-8")
+                      (stage / f"{name}.sha256").write_text(
+                          f"{writer.total_hash.hexdigest()}  {name}\n", encoding="utf-8")
+                      (stage / f"{name}.重组说明.txt").write_text(
+                          f"{version} / linux/{arch} 完整离线交付重组说明\n"
+                          "下载本架构全部四位序号分片及两份 SHA256 清单到同一目录。\n"
+                          "在 Linux / macOS 的终端依次执行（需 sha256sum）：\n"
+                          f"sha256sum --check {name}.parts.sha256\n"
+                          f"cat {name}.part[0-9][0-9][0-9][0-9] > {name}\n"
+                          f"sha256sum --check {name}.sha256\n"
+                          f"tar -xf {name}\n"
+                          f"cd {delivery.name}\n"
+                          "sha256sum --check --strict checksums.sha256\n"
+                          "核验通过后按包内说明执行 bash install.sh；请勿直接 docker load 外层 TAR。\n",
+                          encoding="utf-8")
+                      # 每完成一个架构即释放下载源，避免同时保留双份大包。
+                      shutil.rmtree(artifact)
+                  targets = list(stage.iterdir())
+                  if any((output / path.name).exists() for path in targets):
+                      raise ValueError("Release 附件已存在，拒绝覆盖")
+                  published = []
+                  try:
+                      for path in targets:
+                          target = output / path.name
+                          path.rename(target)
+                          published.append(target)
+                  except BaseException:
+                      for path in published:
+                          path.unlink()
+                      raise
+
+          if __name__ == "__main__":
+              package_release(Path("docker-release-source"), Path("release-assets"))
+          PY
+
       - name: List release assets
         run: |
           set -euo pipefail
@@ -500,10 +676,38 @@ jobs:
             exit 1
           fi
 
+      - name: Preserve release prerelease status
+        id: release_status
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ steps.rel.outputs.tag }}
+        with:
+          script: |
+            // 已有 Release 保持原属性；仅新建时识别 SemVer / PEP 440 预发布标记。
+            const tag = process.env.RELEASE_TAG;
+            let prerelease;
+            try {
+              const { data } = await github.rest.repos.getReleaseByTag({
+                ...context.repo, tag,
+              });
+              prerelease = data.prerelease;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              // 按 tag 查询不返回草稿，补查列表以免覆盖已有草稿的预发布属性。
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                ...context.repo, per_page: 100,
+              });
+              const existing = releases.find(release => release.tag_name === tag);
+              prerelease = existing ? existing.prerelease
+                : /^v\d+\.\d+\.\d+(?:-|(?:a|b|rc)\d+)/i.test(tag);
+            }
+            core.setOutput('prerelease', String(prerelease));
+
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
+          prerelease: ${{ steps.release_status.outputs.prerelease }}
           files: release-assets/*
           fail_on_unmatched_files: true
           # Upsert: works whether Release workflow already created the release.
