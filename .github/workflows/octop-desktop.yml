@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Comma-separated plats, or 'all'"
+        description: "Comma-separated plats, or 'all' for Linux/Windows on amd64/arm64 (four platforms)"
         required: true
         default: "all"
         type: string
@@ -40,7 +40,7 @@ on:
         default: ""
         type: string
       attach_from_run:
-        description: "Existing workflow run ID — attach its Octop-* artifacts and skip the 6-platform rebuild"
+        description: "Existing workflow run ID — attach its Octop-* artifacts and skip the 4-platform rebuild"
         required: false
         default: ""
         type: string
@@ -50,7 +50,7 @@ permissions:
 
 # Builds on the same ref cancel each other (PR retrigger / accidental double
 # dispatch). Attach-only runs use a different group so they cannot cancel an
-# in-flight six-platform package on develop.
+# in-flight four-platform package on develop.
 concurrency:
   group: >-
     green-portable-${{
@@ -157,7 +157,7 @@ jobs:
           retention-days: 7
 
   # Job-level `if` cannot read `matrix.*` (GitHub 422). Filter here so only
-  # selected runners start — PRs → darwin-* + windows-*; dispatch honors `platforms`.
+  # selected runners start — PRs → windows-*; dispatch honors `platforms` (Linux/Windows only).
   select-platforms:
     name: Select platforms
     if: github.event_name != 'workflow_dispatch' || github.event.inputs.attach_from_run == ''
@@ -178,13 +178,11 @@ jobs:
           all_plats = [
               {"plat": "linux-amd64", "arch": "amd64", "os": "ubuntu-24.04"},
               {"plat": "linux-arm64", "arch": "arm64", "os": "ubuntu-24.04-arm"},
-              {"plat": "darwin-arm64", "arch": "arm64", "os": "macos-15"},
-              {"plat": "darwin-amd64", "arch": "amd64", "os": "macos-15-intel"},
               {"plat": "windows-amd64", "arch": "amd64", "os": "windows-latest"},
               {"plat": "windows-arm64", "arch": "arm64", "os": "windows-11-arm"},
           ]
           if os.environ["EVENT_NAME"] == "pull_request":
-              sel = "darwin-arm64,darwin-amd64,windows-amd64,windows-arm64"
+              sel = "windows-amd64,windows-arm64"
           else:
               sel = os.environ.get("PLATFORMS", "all").lower().replace(" ", "")
           known = {row["plat"] for row in all_plats}
