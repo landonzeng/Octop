@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 import shutil
 import subprocess
@@ -30,9 +31,7 @@ def test_windows_wsl_bash_path(monkeypatch: pytest.MonkeyPatch) -> None:
     run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=f"{converted}\n"))
     monkeypatch.setattr("octop.infra.cron.script_run.subprocess.run", run)
     monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: interpreter)
-    assert _windows_local_shell_command("bash", script) == subprocess.list2cmdline(
-        [interpreter, converted]
-    )
+    assert _windows_local_shell_command("bash", script) == f'"{interpreter}" "{converted}"'
     run.assert_called_once_with(
         [interpreter, "-c", f"wslpath -a -u -- {shlex.quote(script)}"],
         check=False,
@@ -55,7 +54,7 @@ def test_windows_wsl_bash_path_falls_back(monkeypatch: pytest.MonkeyPatch, failu
     monkeypatch.setattr("octop.infra.cron.script_run.subprocess.run", run)
     monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: interpreter)
     assert _windows_local_shell_command("bash", r"C:\Users\octop\script.sh") == (
-        subprocess.list2cmdline([interpreter, "/mnt/c/Users/octop/script.sh"])
+        f'"{interpreter}" "/mnt/c/Users/octop/script.sh"'
     )
     run.assert_called_once()
 
@@ -86,10 +85,54 @@ def test_windows_bash_paths_without_probe(
         "octop.infra.cron.script_run.shutil.which",
         lambda name: interpreter if name == interpreter.rsplit("\\", 1)[-1][:-4] else None,
     )
-    assert _windows_local_shell_command("bash", script) == subprocess.list2cmdline(
-        [interpreter, converted]
-    )
+    assert _windows_local_shell_command("bash", script) == f'"{interpreter}" "{converted}"'
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("lang", ["python", "bash", "powershell"])
+def test_windows_shell_quotes_all_arguments(monkeypatch: pytest.MonkeyPatch, lang: str) -> None:
+    """无空格的 & 路径以及带空格、括号的解释器都必须作为完整参数。"""
+    interpreter = r"C:\tools & (cron)\runner.exe"
+    monkeypatch.setattr("octop.infra.cron.script_run.sys.executable", interpreter)
+    monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: interpreter)
+    suffix = {"python": "py", "bash": "sh", "powershell": "ps1"}[lang]
+    command = _windows_local_shell_command(lang, f"jobs/a&b.{suffix}")
+    script = f"jobs/a&b.{suffix}" if lang == "bash" else f"jobs\\a&b.{suffix}"
+    flags = ' "-NoProfile" "-File"' if lang == "powershell" else ""
+    assert command == f'"{interpreter}"{flags} "{script}"'
+
+
+@pytest.mark.parametrize("lang", ["python", "bash", "powershell"])
+@pytest.mark.parametrize(
+    "unsafe", ["%OCTOP_CRON_TEST%", "!expand!", 'a"&echo injected', "a\nb", "a\rb", "a\x00b"]
+)
+@pytest.mark.parametrize("argument", ["script", "interpreter"])
+def test_windows_shell_rejects_unsafe_arguments(
+    monkeypatch: pytest.MonkeyPatch, lang: str, unsafe: str, argument: str
+) -> None:
+    """cmd 引号内仍可扩展变量，因此路径和解释器均需拒绝危险字符。"""
+    interpreter = (
+        rf"C:\tools\{unsafe}\runner.exe" if argument == "interpreter" else r"C:\runner.exe"
+    )
+    monkeypatch.setattr("octop.infra.cron.script_run.sys.executable", interpreter)
+    monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: interpreter)
+    with pytest.raises(ScriptRunError) as exc:
+        _windows_local_shell_command(
+            lang, f"jobs/{unsafe}.py" if argument == "script" else "jobs/safe.py"
+        )
+    assert exc.value.code == "unreadable"
+
+
+@pytest.mark.parametrize("lang", ["bash", "powershell"])
+@pytest.mark.parametrize("suffix", [".cmd", ".BAT"])
+def test_windows_shell_rejects_batch_interpreters(
+    monkeypatch: pytest.MonkeyPatch, lang: str, suffix: str
+) -> None:
+    """拒绝触发二次 cmd 解析的批处理解释器。"""
+    monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: f"runner{suffix}")
+    with pytest.raises(ScriptRunError) as exc:
+        _windows_local_shell_command(lang, "jobs/safe.sh")
+    assert exc.value.code == "interpreter_missing"
 
 
 class _PureStorageWorkspace:
@@ -244,6 +287,81 @@ async def test_local_shell_file_script_runs_in_the_workspace(tmp_path: Path) -> 
     )
     assert result.exit_code == 0
     assert "from-file" in result.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="需要真实 Windows cmd")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lang", ["python", "bash", "powershell"])
+@pytest.mark.parametrize("stem", ["a&b", "a & b (cron)", "a^b", "a(b)"])
+async def test_windows_local_shell_special_file_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lang: str, stem: str
+) -> None:
+    """仅执行临时脚本，经真实 LocalShellBackend/cmd 验证参数不被拆分。"""
+    if lang == "bash":
+        # Windows 的系统 bash 可能未安装 WSL，优先使用已安装的 Git Bash。
+        git_bash = Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Git/bin/bash.exe"
+        interpreter = str(git_bash) if git_bash.is_file() else shutil.which("bash")
+    elif lang == "powershell":
+        interpreter = shutil.which("pwsh") or shutil.which("powershell")
+    else:
+        interpreter = None
+    if lang != "python":
+        if interpreter is None:
+            pytest.skip(f"no {lang} on this host")
+        monkeypatch.setattr("octop.infra.cron.script_run.shutil.which", lambda _name: interpreter)
+    suffix, body = {
+        "python": ("py", "print('special-path-ok')\n"),
+        "bash": ("sh", "printf 'special-path-ok\\n'\n"),
+        "powershell": ("ps1", "Write-Output 'special-path-ok'\n"),
+    }[lang]
+    workspace, spec = _local_shell_workspace(tmp_path)
+    script = tmp_path / "jobs" / f"{stem}.{suffix}"
+    script.parent.mkdir()
+    script.write_text(body, encoding="utf-8")
+    backend = workspace.backend
+    execute = Mock(wraps=backend.execute)
+    monkeypatch.setattr(backend, "execute", execute)
+    result = await run_cron_script(
+        lang=lang,
+        source="file",
+        body="",
+        path=f"jobs/{script.name}",
+        workspace=workspace,
+        backend_spec=spec,
+    )
+    assert result.exit_code == 0, result.stdout
+    assert result.stdout.strip() == "special-path-ok"
+    execute.assert_called_once()
+    assert list(script.parent.iterdir()) == [script]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="需要真实 Windows cmd")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lang", ["python", "bash", "powershell"])
+@pytest.mark.parametrize("stem", ["%OCTOP_CRON_TEST%", "!OCTOP_CRON_TEST!"])
+async def test_windows_local_shell_rejects_expansion_before_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lang: str, stem: str
+) -> None:
+    """真实 Windows 文件名含变量扩展标记时直接拒绝，不调用 backend 执行。"""
+    monkeypatch.setenv("OCTOP_CRON_TEST", 'missing" & echo injected & rem "')
+    workspace, spec = _local_shell_workspace(tmp_path)
+    suffix = {"python": "py", "bash": "sh", "powershell": "ps1"}[lang]
+    script = tmp_path / f"{stem}.{suffix}"
+    script.write_text("unused", encoding="utf-8")
+    execute = Mock(side_effect=AssertionError("unsafe command executed"))
+    monkeypatch.setattr(workspace.backend, "execute", execute)
+    with pytest.raises(ScriptRunError) as exc:
+        await run_cron_script(
+            lang=lang,
+            source="file",
+            body="",
+            path=script.name,
+            workspace=workspace,
+            backend_spec=spec,
+        )
+    assert exc.value.code == "unreadable"
+    execute.assert_not_called()
+    assert list(tmp_path.glob(f"*.{suffix}")) == [script]
 
 
 @pytest.mark.asyncio

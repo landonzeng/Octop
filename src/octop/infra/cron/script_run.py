@@ -87,22 +87,36 @@ def _windows_bash_path(interpreter: str, path: str) -> str:
     return path.replace("\\", "/")
 
 
+def _windows_cmd_arg(value: str) -> str:
+    """强制引用 cmd 参数；拒绝引号、变量扩展和控制字符，避免二次解释。"""
+    if any(char in value for char in '"%!') or any(ord(char) < 32 for char in value):
+        raise ScriptRunError("unreadable", value)
+    # 保留 CRT 参数解析中的尾部反斜杠，不让它转义闭合引号。
+    trailing = len(value) - len(value.rstrip("\\"))
+    return '"' + value + "\\" * trailing + '"'
+
+
 def _windows_local_shell_command(lang: str, path: str) -> str:
     """构造 Windows LocalShell 命令，不替代 backend 执行或提供宿主回退。"""
+    # 在 WSL 路径探测前也验证原始路径；cmd 在双引号内仍会扩展 % 和 !。
+    _windows_cmd_arg(path)
     win_path = str(PureWindowsPath(path))
     if lang == "python":
-        return subprocess.list2cmdline([sys.executable, win_path])
-    if lang == "bash":
-        for name in ("bash", "sh"):
-            found = shutil.which(name)
-            if found:
-                return subprocess.list2cmdline([found, _windows_bash_path(found, path)])
-        raise ScriptRunError("interpreter_missing", "bash")
-    for name in ("pwsh", "powershell"):
-        found = shutil.which(name)
-        if found:
-            return subprocess.list2cmdline([found, "-NoProfile", "-File", win_path])
-    raise ScriptRunError("interpreter_missing", "powershell")
+        argv = [sys.executable, win_path]
+    elif lang == "bash":
+        found = shutil.which("bash") or shutil.which("sh")
+        if not found:
+            raise ScriptRunError("interpreter_missing", "bash")
+        argv = [found, _windows_bash_path(found, path)]
+    else:
+        found = shutil.which("pwsh") or shutil.which("powershell")
+        if not found:
+            raise ScriptRunError("interpreter_missing", "powershell")
+        argv = [found, "-NoProfile", "-File", win_path]
+    # 批处理解释器会触发 cmd 二次解析，不能沿用原生可执行文件的引用规则。
+    if PureWindowsPath(argv[0]).suffix.lower() in {".bat", ".cmd"}:
+        raise ScriptRunError("interpreter_missing", lang)
+    return " ".join(_windows_cmd_arg(arg) for arg in argv)
 
 
 def _is_windows_local_shell(exec_backend: Any) -> bool:
