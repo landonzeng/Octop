@@ -63,7 +63,32 @@ def _sandbox_command(lang: str, path: str) -> str:
     )
 
 
+def _windows_bash_path(interpreter: str, path: str) -> str:
+    """转换 Windows Bash 路径；相对路径仍由执行 backend 的工作目录解析。"""
+    normalized = interpreter.replace("/", "\\").lower()
+    if normalized.endswith("\\windows\\system32\\bash.exe") and PureWindowsPath(path).is_absolute():
+        result: subprocess.CompletedProcess[str] | None
+        try:
+            result = subprocess.run(
+                [interpreter, "-c", f"wslpath -a -u -- {shlex.quote(path)}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+        drive, separator, tail = path.partition(":")
+        if len(drive) == 1 and separator:
+            return f"/mnt/{drive.lower()}{tail.replace(chr(92), '/')}"
+    return path.replace("\\", "/")
+
+
 def _windows_local_shell_command(lang: str, path: str) -> str:
+    """构造 Windows LocalShell 命令，不替代 backend 执行或提供宿主回退。"""
     win_path = str(PureWindowsPath(path))
     if lang == "python":
         return subprocess.list2cmdline([sys.executable, win_path])
@@ -71,7 +96,7 @@ def _windows_local_shell_command(lang: str, path: str) -> str:
         for name in ("bash", "sh"):
             found = shutil.which(name)
             if found:
-                return subprocess.list2cmdline([found, path])
+                return subprocess.list2cmdline([found, _windows_bash_path(found, path)])
         raise ScriptRunError("interpreter_missing", "bash")
     for name in ("pwsh", "powershell"):
         found = shutil.which(name)
@@ -166,12 +191,13 @@ async def _run_via_execute(
             await mkdir(".octop/cron-scripts")
         await workspace.awrite_text(target, body)
         cleanup = target
-    command = (
-        _windows_local_shell_command(lang, target)
-        if _is_windows_local_shell(exec_backend)
-        else _sandbox_command(lang, target)
-    )
     try:
+        # Windows 路径转换可能调用 wslpath，避免阻塞事件循环。
+        command = (
+            await asyncio.to_thread(_windows_local_shell_command, lang, target)
+            if _is_windows_local_shell(exec_backend)
+            else _sandbox_command(lang, target)
+        )
         result = await asyncio.to_thread(execute, command, timeout=SCRIPT_TIMEOUT_SECONDS)
     finally:
         if cleanup:

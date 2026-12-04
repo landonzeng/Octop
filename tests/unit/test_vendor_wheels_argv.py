@@ -22,7 +22,30 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "desktop" / "portable" / "vendor-wheels.sh"
-BASH = shutil.which("bash")
+
+
+def _find_bash() -> str | None:
+    """Windows 显式选择 Git Bash，其他平台沿用 PATH 中的 Bash。"""
+    if os.name != "nt":
+        return shutil.which("bash")
+    for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(key)
+        if root:
+            candidate = Path(root) / "Git" / "bin" / "bash.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+BASH = _find_bash()
+pytestmark = pytest.mark.skipif(
+    BASH is None,
+    reason=(
+        "Git for Windows Bash not installed under Program Files"
+        if os.name == "nt"
+        else "bash not installed on PATH"
+    ),
+)
 
 # ``extra`` is empty for these; override platforms add ``--overrides``.
 NO_OVERRIDE_PLATS = ["linux-amd64", "windows-amd64"]
@@ -54,19 +77,24 @@ def _run_vendor(plat: str, tmp_path: Path) -> tuple[subprocess.CompletedProcess[
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir()
     uv = stub_dir / "uv"
-    uv.write_text(UV_STUB, encoding="utf-8")
+    uv.write_text(UV_STUB, encoding="utf-8", newline="\n")
     uv.chmod(0o755)
     log = tmp_path / "uv-stub.log"
 
     env = dict(os.environ)
     env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
-    env["GREEN_ROOT"] = str(tmp_path / "green")
-    env["VW_STUB_LOG"] = str(log)
+    if os.name == "nt":
+        # 仅暴露 stub 和 Git 工具，避免路径转换失败后调用真实 uv 下载。
+        git_bin = Path(str(BASH)).parent
+        env["PATH"] = os.pathsep.join(map(str, (stub_dir, git_bin.parent / "usr" / "bin", git_bin)))
+    env["GREEN_ROOT"] = (tmp_path / "green").as_posix()
+    env["VW_STUB_LOG"] = log.as_posix()
 
     result = subprocess.run(
-        [str(BASH), str(SCRIPT), plat],
+        [str(BASH), SCRIPT.as_posix(), plat],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=env,
         timeout=120,
         check=False,
@@ -118,12 +146,13 @@ def test_windows_arm64_overrides_drop_unwheeled_ocr(tmp_path: Path) -> None:
             "-c",
             'source "$1" && write_green_overrides windows-arm64 "$2"',
             "bash",
-            str(common),
-            str(out),
+            common.as_posix(),
+            out.as_posix(),
         ],
         capture_output=True,
         text=True,
-        env={**os.environ, "REPO_ROOT": str(REPO_ROOT), "GREEN_ROOT": str(tmp_path)},
+        encoding="utf-8",
+        env={**os.environ, "REPO_ROOT": REPO_ROOT.as_posix(), "GREEN_ROOT": tmp_path.as_posix()},
         timeout=30,
         check=False,
     )
