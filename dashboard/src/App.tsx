@@ -37,6 +37,7 @@ import "./styles/spin-override.css";
 const MainLayout = lazy(() => import("./layouts/MainLayout"));
 const LoginPage = lazy(() => import("./pages/Login"));
 const OidcComplete = lazy(() => import("./pages/Login/OidcComplete"));
+const ExternalComplete = lazy(() => import("./pages/Login/ExternalComplete"));
 const SetupPage = lazy(() => import("./pages/Setup"));
 const InvitePage = lazy(() => import("./pages/Invite"));
 const SharePage = lazy(() => import("./pages/Share"));
@@ -244,6 +245,7 @@ function ThemedApp() {
             <Routes>
               <Route path="/login" element={<LoginPage />} />
               <Route path="/login/oidc/complete" element={<OidcComplete />} />
+              <Route path="/login/external" element={<ExternalComplete />} />
               <Route path="/setup" element={<SetupPage />} />
               <Route path="/invite" element={<InvitePage />} />
               <Route path="/share/:shareId" element={<SharePage />} />

@@ -65,6 +65,8 @@ jobs:
 
   publish:
     name: Publish to PyPI
+    # 仅官方仓库发布 PyPI；Fork 只交付 GitHub Release，不向 PyPI 发包。
+    if: github.repository == 'TencentCloud/Octop'
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
@@ -82,7 +84,9 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: publish
+    needs: [build, publish]
+    # 构建成功后，官方须成功发布 PyPI；Fork 允许跳过 PyPI 后创建 GitHub Release。
+    if: ${{ always() && needs.build.result == 'success' && (needs.publish.result == 'success' || (github.repository != 'TencentCloud/Octop' && needs.publish.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

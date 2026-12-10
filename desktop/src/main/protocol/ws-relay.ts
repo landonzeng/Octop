@@ -4,6 +4,7 @@ import { connect, type Socket } from "node:net";
 
 import type { WsRelayEndpoint } from "../../shared/ipc-contract";
 import { isApiPath } from "./stream-proxy";
+import { backendAuthority } from "../supervisor/process-tree";
 
 /**
  * WebSocket relay for the privileged ``octop://`` page (§5.2).
@@ -29,6 +30,8 @@ const HANDSHAKE_TIMEOUT_MS = 5_000;
 export interface WsRelayOptions {
   /** Current sidecar port, or 0 while it is down / being replaced. */
   backendPort: () => number;
+  /** 当前后端内部连接主机，重启后按连接重新读取。 */
+  backendHost?: () => string;
   /** Origin the shell's own pages report, e.g. ``octop://app``. */
   allowedOrigin: string;
 }
@@ -153,7 +156,9 @@ export class WsRelay {
       return;
     }
 
-    const upstream = connect({ host: "127.0.0.1", port });
+    const host = this.options.backendHost?.() ?? "127.0.0.1";
+    const authority = backendAuthority(host, port);
+    const upstream = connect({ host, port });
     upstream.setNoDelay(true);
     this.sockets.add(upstream);
 
@@ -179,10 +184,10 @@ export class WsRelay {
 
     const headers = [
       `${req.method ?? "GET"} ${target.path}${target.search} HTTP/1.1`,
-      `Host: 127.0.0.1:${port}`,
+      `Host: ${authority}`,
       "Connection: Upgrade",
       "Upgrade: websocket",
-      `Origin: http://127.0.0.1:${port}`,
+      `Origin: http://${authority}`,
       "x-octop-proxy: 1",
     ];
     for (const [header, canonical] of FORWARD_REQUEST_HEADERS) {

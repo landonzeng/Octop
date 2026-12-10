@@ -46,7 +46,7 @@ import {
 } from "./supervisor/runtime-extractor";
 import { compareVersions } from "./supervisor/version";
 import { sha256File } from "./supervisor/sha256";
-import { buildSidecarEnv } from "./supervisor/process-tree";
+import { backendAuthority, buildSidecarEnv, mergeLaunchEnv, resolveBackendBinding } from "./supervisor/process-tree";
 import { SidecarSupervisor } from "./supervisor/sidecar";
 import { contentTypeFor, isExternalLink, resolveDashboardFile, resolveStaticPath } from "./protocol/static-handler";
 import { isApiPath, sanitizeForwardHeaders, toBackendUrl } from "./protocol/stream-proxy";
@@ -139,6 +139,12 @@ let dashboardOrigin: string | null = null;
 // Current loopback port of the sidecar. Read per request (not captured), so a
 // restart after a failed install can hand the proxy a new port.
 let backendPort = 0;
+/** 后端内部连接主机，与 Python 的通配监听地址区分。 */
+let backendHost = "127.0.0.1";
+/** 启动时合并的环境快照，后端重启继续使用相同环境来源。 */
+let backendEnv: NodeJS.ProcessEnv = {};
+/** 本次桌面启动的配置快照，重启复用，避免 Vite 与后端目标不一致。 */
+let backendBinding: Awaited<ReturnType<typeof resolveBackendBinding>> | null = null;
 // §5.2: WebSockets cannot ride the custom scheme, so the page dials this relay.
 let wsRelay: WsRelay | null = null;
 // Everything needed to (re)spawn the sidecar for this launch.
@@ -254,7 +260,7 @@ function registerProtocol(staticRootDir: string): void {
 
     if (isApiPath(pathname)) {
       if (apiAdmissionClosed) return new Response("update in progress", { status: 503 });
-      const target = toBackendUrl(backendPort, pathname, url.search);
+      const target = toBackendUrl(backendPort, pathname, url.search, backendHost);
       const headers = sanitizeForwardHeaders(request.headers);
       headers["x-octop-proxy"] = "1";
       return net.fetch(target, {
@@ -584,15 +590,27 @@ function errorDetail(detail?: string): string | undefined {
   return text || undefined;
 }
 
-/** Spawn the Python sidecar on a fresh loopback port and wait for health. */
+/** 按逐字段配置启动 Python；显式零端口才随机分配，并等待健康检查。 */
 async function startBackend(): Promise<boolean> {
   if (!backend) return false;
-  const port = await reserveRandomPort();
-  const env = buildSidecarEnv(process.env, {
+  // 首次启动只读解析，重启复用地址和端口；冲突直接失败，不接管已有服务。
+  let binding: Awaited<ReturnType<typeof resolveBackendBinding>>;
+  let port: number;
+  try {
+    binding = backendBinding ?? await resolveBackendBinding(backend.octopHome, backendEnv);
+    port = await reserveRandomPort(binding.bindHost, binding.port);
+    backendBinding = { ...binding, port };
+  } catch (error) {
+    backendPort = 0;
+    desktopLog().error(`后端配置或监听端口不可用: ${errorMessageOf(error)}`);
+    return false;
+  }
+  backendHost = binding.connectHost;
+  const env = buildSidecarEnv(backendEnv, {
     octopHome: backend.octopHome,
     portableDir: backend.portableDir,
     port,
-    bindHost: "127.0.0.1",
+    bindHost: binding.bindHost,
   });
   backendPort = port;
   const sidecar = new SidecarSupervisor({
@@ -600,6 +618,7 @@ async function startBackend(): Promise<boolean> {
     args: [backend.launchScript, "run"],
     env,
     cwd: backend.cwd,
+    connectHost: backendHost,
     port,
     onExit: ({ code, signal, output }) => {
       const summary = `sidecar exited code=${code ?? "null"} signal=${signal ?? "null"}`;
@@ -614,11 +633,11 @@ async function startBackend(): Promise<boolean> {
     },
   });
   supervisor = sidecar;
-  desktopLog().info(`starting sidecar on 127.0.0.1:${port}`);
+  desktopLog().info(`starting sidecar on ${backendAuthority(binding.bindHost, port)}`);
   sidecar.start();
   const ready = await sidecar.waitUntilReady();
   if (!ready) {
-    desktopLog().error(`sidecar was not ready on 127.0.0.1:${port}`);
+    desktopLog().error(`sidecar was not ready on ${backendAuthority(backendHost, port)}`);
     // The exit handler already kept the tail when the process died. A timeout
     // leaves it running, so that tail still has to be written from here.
     if (sidecar.isRunning()) {
@@ -969,7 +988,8 @@ async function boot(): Promise<void> {
   // inherit it). The extraction dir and the child env must agree on one root.
   const loginShellEnv =
     process.platform === "win32" ? {} : await readLoginShellEnv(process.env.SHELL);
-  const octopHome = resolveOctopHome(process.env, loginShellEnv);
+  backendEnv = mergeLaunchEnv(process.env, loginShellEnv);
+  const octopHome = resolveOctopHome(backendEnv, {});
   installDesktopLog(octopHome);
   desktopLog().info(`desktop ${appVersion} home=${octopHome}`);
   await installSystemTray();
@@ -1056,7 +1076,7 @@ async function boot(): Promise<void> {
   }
   deviceSession = new DeviceSessionClient({
     store: credentialStore,
-    baseUrl: () => (apiAdmissionClosed || !backendPort ? null : `http://127.0.0.1:${backendPort}`),
+    baseUrl: () => (apiAdmissionClosed || !backendPort ? null : `http://${backendAuthority(backendHost, backendPort)}`),
     label: `${process.platform}-${process.arch}`,
   });
 
@@ -1070,6 +1090,7 @@ async function boot(): Promise<void> {
   const windowOrigin = dashboardDev ? dashboardDevOrigin(dashboardDev.port) : WINDOW_ORIGIN;
   wsRelay = new WsRelay({
     backendPort: () => (apiAdmissionClosed || !backendPort ? 0 : backendPort),
+    backendHost: () => backendHost,
     allowedOrigin: windowOrigin,
   });
   try {
@@ -1082,9 +1103,9 @@ async function boot(): Promise<void> {
   const ready = await startBackend();
   if (!ready) {
     early.showError({
-      message: "Python 后端未能就绪（健康检查超时或进程提前退出）。请查看日志后重试。",
+      message: "Python 后端启动失败（配置无效、端口占用、健康检查超时或进程提前退出）。请查看日志后重试。",
         detail: errorDetail(
-          backend ? `启动器: ${backend.launchScript}\n端口: 127.0.0.1:${backendPort}` : undefined,
+          backend ? `启动器: ${backend.launchScript}\n连接目标: ${backendAuthority(backendHost, backendPort)}` : undefined,
         ),
     });
     return;
@@ -1097,6 +1118,7 @@ async function boot(): Promise<void> {
         sourceDir: dashboardDev.sourceDir,
         port: dashboardDev.port,
         apiPort: backendPort,
+        apiHost: backendHost,
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);

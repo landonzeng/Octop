@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { HEALTH_TIMEOUT_MS, waitForHealth } from "./health";
-import { signalTree } from "./process-tree";
+import { backendAuthority, signalTree } from "./process-tree";
 
 /**
  * Owns ONE sidecar process per app launch (§3.1/§3.3). It spawns the Python
@@ -15,6 +15,8 @@ export interface SidecarConfig {
   env: NodeJS.ProcessEnv;
   cwd: string;
   port: number;
+  /** 内部健康检查连接主机；不使用通配监听地址。 */
+  connectHost?: string;
   /** Fired once, after the child has exited. ``output`` is the retained tail. */
   onExit?: (notice: SidecarExitNotice) => void;
 }
@@ -95,12 +97,12 @@ export class SidecarSupervisor {
     return waitForHealth(
       async () => {
         try {
-          const res = await fetch(`http://127.0.0.1:${this.port}/api/health`, {
+          const res = await fetch(`http://${backendAuthority(this.config.connectHost ?? "127.0.0.1", this.port)}/api/health`, {
             cache: "no-store",
           });
           if (!res.ok) return { ok: false };
           const body = (await res.json()) as unknown;
-          return { ok: res.ok, body };
+          return { ok: res.ok && this.isRunning(), body };
         } catch {
           return { ok: false };
         }
