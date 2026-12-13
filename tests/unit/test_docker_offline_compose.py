@@ -47,6 +47,7 @@ def test_offline_compose_preserves_runtime_and_data_contract() -> None:
     assert service["ports"] == ["${OCTOP_LISTEN_ADDRESS:-0.0.0.0}:${OCTOP_HOST_PORT:-8088}:8088"]
     assert service["environment"] == {
         "HOME": "/data",
+        "OCTOP_BROWSER_START_URL": "${OCTOP_BROWSER_START_URL:-}",
         "OCTOP_BIND_HOST": "0.0.0.0",
         "OCTOP_PORT": "8088",
         "LANGFUSE_TRACING_ENABLED": "false",

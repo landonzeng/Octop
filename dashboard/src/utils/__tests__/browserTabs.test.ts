@@ -1,9 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
+  browserStartUrl,
   closeBrowserTabOptimistic,
   markBrowserTabActive,
   mergeBrowserTabsStable,
 } from "../browserTabs";
+
+describe("browserStartUrl", () => {
+  const home = "http://portal:8080/home?q=1#page";
+
+  it("探测完成前不启动，空地址使用部署页", () => {
+    expect(browserStartUrl("")).toBe("");
+    expect(browserStartUrl("", home)).toBe(home);
+    expect(browserStartUrl("about:blank", home)).toBe("about:blank");
+  });
+
+  it("保留手输和恢复地址", () => {
+    expect(browserStartUrl("intranet", home)).toBe("https://intranet");
+    expect(browserStartUrl(home, "about:blank")).toBe(home);
+  });
+});
 
 const previous = [
   { id: "a", title: "B站", url: "https://www.bilibili.com/", active: false },

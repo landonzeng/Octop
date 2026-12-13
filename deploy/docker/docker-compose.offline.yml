@@ -25,6 +25,7 @@ services:
     # 仅设置运行必需项并禁用追踪，不用空数据库/API 变量覆盖现场配置。
     environment:
       HOME: /data
+      OCTOP_BROWSER_START_URL: "${OCTOP_BROWSER_START_URL:-}"
       OCTOP_BIND_HOST: 0.0.0.0
       OCTOP_PORT: '8088'
       LANGFUSE_TRACING_ENABLED: 'false'

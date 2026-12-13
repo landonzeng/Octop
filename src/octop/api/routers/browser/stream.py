@@ -67,7 +67,7 @@ def _normalize_nav_url(raw: str) -> str:
     t = raw.strip()
     if not t:
         return ""
-    if t.lower().startswith(("http://", "https://")):
+    if t == "about:blank" or t.lower().startswith(("http://", "https://")):
         return t
     return f"https://{t}"
 
@@ -474,11 +474,11 @@ async def run_browser_stream_session(
             assert sess is not None  # create=True always returns or raises
 
             start_url = _normalize_nav_url(str(start_msg.get("url") or ""))
-            if start_url and start_url not in {"about:blank"}:
+            if start_url:
                 try:
                     await sess.navigate(start_url)
                 except Exception as exc:
-                    logger.warning("initial navigate to %s failed: %s", start_url, exc)
+                    logger.warning("initial navigation failed: %s", type(exc).__name__)
                     await send_json(
                         {
                             "type": "error",

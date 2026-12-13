@@ -222,7 +222,9 @@ jobs:
       - name: Read package version
         run: |
           set -euo pipefail
-          VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -1)
+          REPO_ROOT="$PWD"
+          source desktop/portable/_common.sh
+          VER=$(octop_version)
           echo "OCTOP_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "version=${VER}"
 

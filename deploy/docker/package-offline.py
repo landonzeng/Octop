@@ -44,7 +44,7 @@ def main():
     if directory.is_relative_to(ROOT):
         parser.error('交付目录必须位于仓库外部')
     directory.mkdir(parents=True, exist_ok=False)
-    version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version'].replace('.post', '.')
     lock = tomllib.loads((ROOT / 'uv.lock').read_text(encoding='utf-8'))
     matplotlib_version = next(item['version'] for item in lock['package'] if item['name'] == 'matplotlib')
     tag = f'octop:{version}-full-{args.arch}-{stamp}'

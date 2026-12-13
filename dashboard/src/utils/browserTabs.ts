@@ -1,3 +1,12 @@
+import { normalizeUrl } from "./normalizeUrl";
+
+/** 仅解析新会话地址；部署配置未就绪时禁止抢先启动。 */
+export function browserStartUrl(address: string, startUrl?: string): string {
+  if (!startUrl) return "";
+  if (address.trim() === "about:blank") return "about:blank";
+  return normalizeUrl(address) || startUrl;
+}
+
 export interface BrowserTabLike {
   id: number | string;
   url: string;
