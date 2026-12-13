@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
@@ -99,12 +100,32 @@ def test_recover_sqlite_file_python_iterdump_fallback(tmp_path: Path) -> None:
     assert rows == [(1, "alpha"), (2, "beta")]
 
 
-@pytest.mark.skipif(shutil.which("sqlite3") is None, reason="sqlite3 CLI not installed")
 def test_recover_sqlite_file_via_sqlite3_cli(tmp_path: Path) -> None:
+    sqlite3_exe = shutil.which("sqlite3")
+    if sqlite3_exe is None:
+        pytest.skip("sqlite3 CLI not installed; requires working .recover support")
     db_path = tmp_path / "octop.db"
     _create_sample_db(db_path)
 
-    result = recover_sqlite_file(db_path, mode="recover")
+    # 仅此 CLI 恢复测试依赖可用的 .recover，纯 Python 回退测试始终执行。
+    try:
+        probe = subprocess.run(
+            [sqlite3_exe, str(db_path), ".recover"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"sqlite3 CLI .recover probe could not run: {exc}")
+    if probe.returncode != 0 or not probe.stdout.strip():
+        pytest.skip(
+            f"sqlite3 CLI .recover unavailable (exit {probe.returncode}): {probe.stderr.strip()}"
+        )
+
+    result = recover_sqlite_file(db_path, mode="recover", sqlite3_bin=sqlite3_exe)
     assert result.ok is True
     assert result.method == "sqlite3_recover"
     assert Path(result.backup_path).is_file()

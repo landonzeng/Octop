@@ -1,0 +1,38 @@
+# 离线部署仅使用 docker load 导入的镜像；不构建、不拉取。
+# 新装请先 mkdir -p /data/octopData（自定义目录时同步修改 .env）。
+# 复用旧数据前先停止旧容器并完整备份，禁止两个实例同时写入；不得执行 down -v。
+# 升级时保留现场 .env 的数据目录和端口，一起核对并更新 OCTOP_IMAGE 完整标签与 OCTOP_PLATFORM 平台。
+# 镜像降级不负责自动数据回滚；需要恢复数据时使用停机备份。
+
+# 固定项目身份，避免交付目录变化产生另一套实例；不固定容器名以免与旧 docker run 冲突。
+name: octop
+services:
+  octop:
+    # 标签由交付包 .env 提供；镜像缺失直接失败，绝不联网拉取。
+    image: '${OCTOP_IMAGE:?请指定离线包的完整镜像标签}'
+    pull_policy: never
+    platform: '${OCTOP_PLATFORM:-linux/amd64}'
+    # 除人工停止外自动重启，桌面共享内存及文件句柄限制与 full 镜像一致。
+    restart: unless-stopped
+    shm_size: "1gb"
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    # 默认监听所有网卡；公网部署必须配置防火墙，或将监听地址改为 127.0.0.1。
+    ports:
+      - '${OCTOP_LISTEN_ADDRESS:-0.0.0.0}:${OCTOP_HOST_PORT:-8088}:8088'
+    # 仅设置运行必需项并禁用追踪，不用空数据库/API 变量覆盖现场配置。
+    environment:
+      HOME: /data
+      OCTOP_BIND_HOST: 0.0.0.0
+      OCTOP_PORT: '8088'
+      LANGFUSE_TRACING_ENABLED: 'false'
+    # 持久化完整应用数据；路径不存在时拒绝启动，避免误创建空目录。
+    volumes:
+      - type: bind
+        source: '${OCTOP_DATA_DIR:-/data/octopData}'
+        target: /data/.octop
+        bind:
+          create_host_path: false
+    # 继承镜像的健康检查与用户身份，不覆盖镜像运行约定。

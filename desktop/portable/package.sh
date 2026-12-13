@@ -8,6 +8,7 @@
 # Usage:
 #   bash desktop/portable/package.sh                # host platform (online install)
 #   bash desktop/portable/package.sh darwin-arm64
+#   bash desktop/portable/package.sh windows-amd64 --resume  # 复用同版本完整 staging
 #   OCTOP_GREEN_OFFLINE=1 bash desktop/portable/package.sh   # require local wheels
 #
 # Layout of each zip:
@@ -18,7 +19,7 @@
 #     README.txt
 #
 # Public filename is Octop-portable-<plat>-<version>.zip (see portable_zip_basename).
-# Extras match the published image: browser only. Desktop, OCR, and local
+# 标准便携包包含 browser 与 charts；Desktop、OCR 和本地
 # embedding stay on the Docker :full image, not in this zip.
 set -euo pipefail
 
@@ -103,12 +104,14 @@ assemble_one() {
   fi
 
   mkdir -p "$wheel_dir" "$GREEN_RELEASE" "$GREEN_ROOT"
+  # 显式续建只复用已完成 staging，版本和归档仍会验证。
+  if [[ "${2:-}" != "--resume" ]]; then
   local octop_whl
   octop_whl="$(build_octop_wheel "$wheel_dir")"
 
   local req_file="${GREEN_ROOT}/requirements-${plat}.txt"
-  # browser only. desktop / local-embedding / knowledge-ocr are the Docker full image.
-  local export_extra=(--extra browser)
+  # 标准便携包包含 browser 和 charts，其余重型依赖留在 Docker full 镜像。
+  local export_extra=(--extra browser --extra charts)
   echo "[package] ${plat}: exporting frozen deps → ${req_file}" >&2
   uv export --project "$REPO_ROOT" --frozen --no-dev --no-emit-project --no-hashes \
     "${export_extra[@]}" -o "$req_file" >/dev/null
@@ -272,35 +275,94 @@ assemble_one() {
       "${REPO_ROOT}/pyproject.toml" | head -1
   } > "${staging}/VERSION.txt"
 
-  rm -f "$zip_path"
+  fi
+  if [[ ! -f "${staging}/VERSION.txt" ]] ||
+    ! grep -Fxq "octop_version=$(octop_version)" "${staging}/VERSION.txt" ||
+    ! grep -Fxq "platform=${plat}" "${staging}/VERSION.txt"; then
+    echo "[package] staging missing or version/platform mismatch" >&2
+    exit 1
+  fi
   echo "[package] ${plat}: zipping → ${zip_path}"
-  local zip_name zip_stem
+  local zip_name archive_py
   zip_name="$(basename "$zip_path")"
-  zip_stem="${zip_name%.zip}"
+  # 使用宿主便携运行时的绝对路径，切换目录后仍可执行（兼容交叉打包）。
+  archive_py="$(runtime_python "$(cd "${GREEN_RUNTIMES}/$(host_plat)" && pwd)")"
   (
     cd "$GREEN_RELEASE"
-    if command -v zip >/dev/null 2>&1; then
-      zip -qry "$zip_name" "Octop-${plat}"
+    partial_zip="${zip_name%.zip}.partial.zip"
+    # 任何失败都只清理临时包，已有正式包在 CRC 校验成功前保持不变。
+    trap 'rm -f "$partial_zip"' EXIT
+    rm -f "$partial_zip"
+    if command -v zip >/dev/null 2>&1 && zip -qry "$partial_zip" "Octop-${plat}"; then
+      :
     else
-      # Windows runners often have `python` but not `python3` / `zip`.
-      py=""
-      if command -v python3 >/dev/null 2>&1; then
-        py=python3
-      elif command -v python >/dev/null 2>&1; then
-        py=python
-      fi
-      if [[ -z "$py" ]]; then
-        echo "[package] need zip or python to create archive" >&2
-        exit 1
-      fi
-      "$py" -c "import shutil; shutil.make_archive('${zip_stem}', 'zip', '.', 'Octop-${plat}')"
+      echo "[package] zip unavailable or failed; falling back to Python zipfile" >&2
+      rm -f "$partial_zip"
+      "$archive_py" - "$partial_zip" "Octop-${plat}" <<'PY'
+import os
+import shutil
+import stat
+import sys
+import zipfile
+from pathlib import Path
+
+
+# 逐项归档并保存 Unix 权限、符号链接和空目录；绝不遍历链接目标。
+def add_entry(archive, path):
+    metadata = path.lstat()
+    mode = metadata.st_mode
+    name = path.as_posix()
+    if stat.S_ISDIR(mode):
+        name += '/'
+    if stat.S_ISLNK(mode):
+        info = zipfile.ZipInfo(name)
+    else:
+        info = zipfile.ZipInfo.from_file(path, name, strict_timestamps=False)
+    info.create_system = 3
+    info.external_attr = mode << 16
+    info.compress_type = zipfile.ZIP_DEFLATED
+    if stat.S_ISLNK(mode):
+        archive.writestr(info, os.fsencode(os.readlink(path)))
+    elif stat.S_ISDIR(mode):
+        info.external_attr |= 0x10
+        archive.writestr(info, b'')
+        for child in path.iterdir():
+            add_entry(archive, child)
+    else:
+        with path.open('rb') as source, archive.open(info, 'w', force_zip64=True) as target:
+            shutil.copyfileobj(source, target)
+
+
+with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+    add_entry(archive, Path(sys.argv[2]))
+PY
     fi
+    "$archive_py" - "$partial_zip" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    bad_file = archive.testzip()
+    if bad_file is not None:
+        raise RuntimeError(f'ZIP CRC check failed: {bad_file}')
+print('[package] ZIP CRC check OK')
+PY
+    mv -f "$partial_zip" "$zip_name"
   )
   echo "[package] wrote ${zip_path}"
 }
 
 main() {
   local plat="${1:-}"
+  local resume="${2:-}"
+  if [[ "$plat" == "--resume" ]]; then
+    plat=""
+    resume="--resume"
+  fi
+  if [[ -n "$resume" && "$resume" != "--resume" ]] || [[ $# -gt 2 ]]; then
+    echo "usage: package.sh [platform] [--resume]" >&2
+    exit 1
+  fi
   if [[ -z "$plat" ]]; then
     plat="$(host_plat)"
   fi
@@ -308,7 +370,7 @@ main() {
     echo "unknown platform: $plat (known: ${ALL_PLATS[*]})" >&2
     exit 1
   fi
-  assemble_one "$plat"
+  assemble_one "$plat" "$resume"
 }
 
-main "${1:-}"
+main "$@"

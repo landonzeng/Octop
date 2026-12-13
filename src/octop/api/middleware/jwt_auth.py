@@ -47,7 +47,16 @@ def install(app: Any, server: Any) -> None:
         except OctopError as exc:
             locale = resolve_request_locale(request)
             return JSONResponse(status_code=exc.status, content=exc.to_envelope(locale=locale))
-        if not path.startswith("/api/") or is_jwt_exempt_request(request):
+        # CORS 预检仅豁免用户 JWT 校验，不能绕过 agent 令牌边界。
+        if (
+            not path.startswith("/api/")
+            or (
+                request.method == "OPTIONS"
+                and "origin" in request.headers
+                and "access-control-request-method" in request.headers
+            )
+            or is_jwt_exempt_request(request)
+        ):
             return await call_next(request)
 
         raw = extract_raw_token(

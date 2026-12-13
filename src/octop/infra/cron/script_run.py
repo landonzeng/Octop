@@ -63,21 +63,60 @@ def _sandbox_command(lang: str, path: str) -> str:
     )
 
 
+def _windows_bash_path(interpreter: str, path: str) -> str:
+    """转换 Windows Bash 路径；相对路径仍由执行 backend 的工作目录解析。"""
+    normalized = interpreter.replace("/", "\\").lower()
+    if normalized.endswith("\\windows\\system32\\bash.exe") and PureWindowsPath(path).is_absolute():
+        result: subprocess.CompletedProcess[str] | None
+        try:
+            result = subprocess.run(
+                [interpreter, "-c", f"wslpath -a -u -- {shlex.quote(path)}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+        drive, separator, tail = path.partition(":")
+        if len(drive) == 1 and separator:
+            return f"/mnt/{drive.lower()}{tail.replace(chr(92), '/')}"
+    return path.replace("\\", "/")
+
+
+def _windows_cmd_arg(value: str) -> str:
+    """强制引用 cmd 参数；拒绝引号、变量扩展和控制字符，避免二次解释。"""
+    if any(char in value for char in '"%!') or any(ord(char) < 32 for char in value):
+        raise ScriptRunError("unreadable", value)
+    # 保留 CRT 参数解析中的尾部反斜杠，不让它转义闭合引号。
+    trailing = len(value) - len(value.rstrip("\\"))
+    return '"' + value + "\\" * trailing + '"'
+
+
 def _windows_local_shell_command(lang: str, path: str) -> str:
+    """构造 Windows LocalShell 命令，不替代 backend 执行或提供宿主回退。"""
+    # 在 WSL 路径探测前也验证原始路径；cmd 在双引号内仍会扩展 % 和 !。
+    _windows_cmd_arg(path)
     win_path = str(PureWindowsPath(path))
     if lang == "python":
-        return subprocess.list2cmdline([sys.executable, win_path])
-    if lang == "bash":
-        for name in ("bash", "sh"):
-            found = shutil.which(name)
-            if found:
-                return subprocess.list2cmdline([found, path])
-        raise ScriptRunError("interpreter_missing", "bash")
-    for name in ("pwsh", "powershell"):
-        found = shutil.which(name)
-        if found:
-            return subprocess.list2cmdline([found, "-NoProfile", "-File", win_path])
-    raise ScriptRunError("interpreter_missing", "powershell")
+        argv = [sys.executable, win_path]
+    elif lang == "bash":
+        found = shutil.which("bash") or shutil.which("sh")
+        if not found:
+            raise ScriptRunError("interpreter_missing", "bash")
+        argv = [found, _windows_bash_path(found, path)]
+    else:
+        found = shutil.which("pwsh") or shutil.which("powershell")
+        if not found:
+            raise ScriptRunError("interpreter_missing", "powershell")
+        argv = [found, "-NoProfile", "-File", win_path]
+    # 批处理解释器会触发 cmd 二次解析，不能沿用原生可执行文件的引用规则。
+    if PureWindowsPath(argv[0]).suffix.lower() in {".bat", ".cmd"}:
+        raise ScriptRunError("interpreter_missing", lang)
+    return " ".join(_windows_cmd_arg(arg) for arg in argv)
 
 
 def _is_windows_local_shell(exec_backend: Any) -> bool:
@@ -166,12 +205,13 @@ async def _run_via_execute(
             await mkdir(".octop/cron-scripts")
         await workspace.awrite_text(target, body)
         cleanup = target
-    command = (
-        _windows_local_shell_command(lang, target)
-        if _is_windows_local_shell(exec_backend)
-        else _sandbox_command(lang, target)
-    )
     try:
+        # Windows 路径转换可能调用 wslpath，避免阻塞事件循环。
+        command = (
+            await asyncio.to_thread(_windows_local_shell_command, lang, target)
+            if _is_windows_local_shell(exec_backend)
+            else _sandbox_command(lang, target)
+        )
         result = await asyncio.to_thread(execute, command, timeout=SCRIPT_TIMEOUT_SECONDS)
     finally:
         if cleanup:

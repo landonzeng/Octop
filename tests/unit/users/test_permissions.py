@@ -100,6 +100,11 @@ def test_categories_match_nav_groups() -> None:
     assert PERMISSIONS["users"].page == "users"
     assert PERMISSIONS["sso_wecom"].page == "users"
     assert PERMISSIONS["sso_wecom"].label_zh == "企微登录"
+    assert PERMISSIONS["sso_external"].page == "users"
+    assert PERMISSIONS["sso_external"].category == "admin"
+    assert PERMISSIONS["sso_external"].assignable
+    assert "sso_external" not in BASELINE_PERMISSIONS
+    assert PERMISSIONS["app_config"].page == "advanced"
     assert not PERMISSIONS["sso"].assignable
     assert PERMISSIONS["user_roles"].label_zh == "角色管理"
     assert PERMISSIONS["security_hitl"].label_zh == "工具审批"
@@ -125,13 +130,33 @@ def test_legacy_umbrella_expands_to_tabs() -> None:
     user = _FakeUser(is_admin=False, permissions=["sso", "browser"])
     assert user_has_permission(user, "sso_wecom") is True
     assert user_has_permission(user, "sso_ldap") is True
+    assert user_has_permission(user, "sso_external") is True
     assert user_has_permission(user, "sso") is True
     shown = effective_permissions(user)
     assert "sso" not in shown
     assert "sso_wecom" in shown
     assert "browser" in shown
     stored = validate_permission_keys(["sso", "browser"])
-    assert stored == ["sso_feishu", "sso_wecom", "sso_dingtalk", "sso_oidc", "sso_ldap", "browser"]
+    assert stored == [
+        "sso_feishu",
+        "sso_wecom",
+        "sso_dingtalk",
+        "sso_oidc",
+        "sso_ldap",
+        "sso_external",
+        "browser",
+    ]
+
+
+def test_external_permission_does_not_grant_other_admin_tabs() -> None:
+    """外部登录配置独立授权，不隐式获得应用配置或其他 SSO 权限。"""
+    user = _FakeUser(is_admin=False, permissions=["sso_external"])
+    assert user_has_permission(user, "sso_external") is True
+    assert user_has_permission(user, "sso") is True
+    assert user_has_permission(user, "sso_wecom") is False
+    assert user_has_permission(user, "app_config") is False
+    assert effective_permissions(user) == ["sso_external"]
+    assert validate_permission_keys(["sso_external", "sso_external"]) == ["sso_external"]
 
 
 def test_connector_tab_satisfies_legacy_route_key() -> None:
