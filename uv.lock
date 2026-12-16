@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -2930,7 +2930,7 @@ wheels = [
 
 [[package]]
 name = "octop"
-version = "1.0.3b12.post1"
+version = "1.0.3b12.post2"
 source = { editable = "." }
 dependencies = [
     { name = "acme" },
@@ -3057,7 +3057,7 @@ requires-dist = [
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "octop-browser", specifier = ">=1.0.1" },
     { name = "octop-gateway", specifier = ">=1.0.7" },
-    { name = "octop-harness", extras = ["all", "cubesandbox-native", "remote-backends"], specifier = ">=1.0.15" },
+    { name = "octop-harness", extras = ["all", "cubesandbox-native", "remote-backends"], git = "https://github.com/landonzeng/octop-harness?rev=828001b2a2a4044025b84e74eb0dfcb64fd087e9" },
     { name = "octop-memory", specifier = ">=1.0.8" },
     { name = "onnxruntime", marker = "extra == 'knowledge-ocr'", specifier = ">=1.17" },
     { name = "openpyxl", specifier = ">=3.1" },
@@ -3155,7 +3155,7 @@ wheels = [
 [[package]]
 name = "octop-harness"
 version = "1.0.15"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/landonzeng/octop-harness?rev=828001b2a2a4044025b84e74eb0dfcb64fd087e9#828001b2a2a4044025b84e74eb0dfcb64fd087e9" }
 dependencies = [
     { name = "deepagents" },
     { name = "httpx" },
@@ -3171,10 +3171,7 @@ dependencies = [
     { name = "octop-browser" },
     { name = "octop-memory" },
     { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/99/75/baf271667461c8cacf4ff8fc2678b580b36ea1ef2c274d7fbb0425ce625c/octop_harness-1.0.15.tar.gz", hash = "sha256:4f8e656d51422bdbcd73cd55400e8f54e4a2149f4f07b04690627a7d71a23c8a", size = 1101640, upload-time = "2026-12-09T02:28:30.785Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/63/8545da893247dd0201d98f2b6283726242173c5fedf65444f1c88e9ad665/octop_harness-1.0.15-py3-none-any.whl", hash = "sha256:15e9bc1bd4056c7e78b5a112b6d466d4baa774b6552488a8bd107274677bcd40", size = 1296570, upload-time = "2026-12-09T02:28:29.251Z" },
+    { name = "tzdata" },
 ]
 
 [package.optional-dependencies]

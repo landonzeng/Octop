@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "octop"
-version = "1.0.3b12.post1"
+version = "1.0.3b12.post2"
 description = "Smarter self-hosted AI assistant for multiple users and agents, built on octop-harness"
 readme = "README.md"
 license = { text = "MIT" }
@@ -113,6 +113,10 @@ dev = [
 
 [project.scripts]
 octop = "octop.cli.main:cli"
+
+[tool.uv.sources]
+# 固定请求级扩展快照实现，保留项目依赖声明中的完整 extras。
+octop-harness = { git = "https://github.com/landonzeng/octop-harness", rev = "828001b2a2a4044025b84e74eb0dfcb64fd087e9" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/octop"]
