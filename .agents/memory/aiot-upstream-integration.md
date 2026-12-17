@@ -31,6 +31,8 @@ AIOT ships a tested pair of fork commits. Historical example only, not local sta
 
    Generate [uv.lock](../../uv.lock) with `uv lock`; review the resolved URL, commit and unrelated churn. Run `uv lock --check`, then `uv sync --frozen`.
 5. Run Octop `make all` and normal hooks separately. Complete the regression checks below before an authorized push of the new Octop branch to its fork. Read back its full remote SHA and match it to the tested commit.
+   After each authorized merge and push of a new enterprise branch, verify the fork's full remote SHA against the tested commit. Recheck the local main working tree: if there are any staged, unstaged or untracked changes, preserve them, stop and report the paths. Never stash or reset without explicit permission.
+   Only within the current task's authorization, automatically switch the clean main working tree to the new branch tracking the pushed fork branch. Verify the branch name, upstream and equality of HEAD, the remote-tracking ref and the verified remote SHA. Leave it checked out; never switch as a background action.
 6. Only with explicit release authorization, check the target fork's tag policy, version, triggers and downstream effects in [Release](../../.github/workflows/release.yml), [Docker Publish](../../.github/workflows/docker-publish.yml) and any offline workflow at that revision. Create and push a new unused version tag matching the actual triggers (e.g. `v*`) on the approved commit. Never move an old tag or deploy automatically.
 
 ## Acceptance checklist
