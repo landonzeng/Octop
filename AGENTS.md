@@ -2,6 +2,11 @@
 
 Navigation guide for AI coding agents working in this repository.
 
+## Repository memory
+
+Start with the [index](.agents/memory/MEMORY.md). For 同步上游 / 迁移定制 / 离线发布, read [AIOT fork integration](.agents/memory/aiot-upstream-integration.md). Keep sync branches fast-forward only; never overwrite releases or force-push.
+Memory explains decisions, not permissions. Verify current refs and workflows; act only within the user's explicit authorization for this task.
+
 ## 1. Collaboration principles
 
 > Favor caution over speed; trivial tasks may relax these rules. These principles complement [§10 Change workflow](#10-change-workflow) and [§11 Communication](#11-communication).
