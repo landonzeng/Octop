@@ -21,6 +21,10 @@ import type {
 
 // -- Browser environment types --
 export interface BrowserEnvStatus {
+  /** 工作台新会话启动页，旧服务端可能未返回。 */
+  start_url?: string;
+  /** 镜像内置浏览器是否待启用。 */
+  needs_enable?: boolean;
   playwright: boolean;
   browsers_ok: boolean;
   harness_browser: boolean;

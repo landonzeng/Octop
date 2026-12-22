@@ -17,7 +17,7 @@ from octop.api.deps import (
     maybe_sliding_renew_token,
     sign_token,
 )
-from octop.infra.auth.tokens import PURPOSE_ACCESS
+from octop.infra.auth.tokens import PURPOSE_ACCESS, PURPOSE_AGENT
 from octop.infra.server import OctopServer
 
 
@@ -42,6 +42,9 @@ def test_exempt_paths() -> None:
     assert is_jwt_exempt_path("/api/auth/oauth/start")
     assert is_jwt_exempt_path("/api/auth/oauth/callback")
     assert is_jwt_exempt_path("/api/auth/oauth/exchange")
+    assert is_jwt_exempt_path("/api/auth/external/exchange")
+    assert not is_jwt_exempt_path("/api/auth/external")
+    assert not is_jwt_exempt_path("/api/auth/external/exchange/extra")
     assert is_jwt_exempt_path("/api/auth/invite/validate")
     assert is_jwt_exempt_path("/api/auth/invite/redeem")
     assert is_jwt_exempt_path("/api/docs")
@@ -51,6 +54,8 @@ def test_exempt_paths() -> None:
     assert not is_jwt_exempt_path("/api/agents/a/threads/t/share")
     assert not is_jwt_exempt_path("/api/auth/oidc/config")
     assert not is_jwt_exempt_path("/api/auth/oauth/providers/feishu")
+    assert not is_jwt_exempt_path("/api/auth/oauth/providers/external")
+    assert not is_jwt_exempt_path("/api/auth/oauth/providers/external/test")
     assert not is_jwt_exempt_path("/api/auth/oauth/bind/start")
     assert not is_jwt_exempt_path("/api/users/invites")
     assert not is_jwt_exempt_path("/api/auth/oidc/config/test")
@@ -251,3 +256,131 @@ async def test_middleware_localizes_auth_errors_by_accept_language(client) -> No
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "TOKEN_EXPIRED"
     assert r.json()["error"]["message"] == "登录已过期，请重新登录。"
+
+
+@pytest.fixture
+async def cors_client(tmp_path: Path):
+    """通过实际 build_app 构建带 CORS 的应用，保留完整中间件链。"""
+    write_octop_config(tmp_path, cors_origins=["https://external.example"])
+    srv = OctopServer(home=tmp_path)
+    await srv.start()
+    await ensure_control_plane_bound(srv)
+    app = build_app(srv)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as c:
+            yield c, srv, tmp_path
+    finally:
+        await srv.stop()
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+async def test_cors_preflight_bypasses_jwt(cors_client, initialized: bool) -> None:
+    """合法无 JWT 预检在初始化前后均由 CORS 直接处理。"""
+    c, _srv, home = cors_client
+    if initialized:
+        await bootstrap_admin(c, home)
+    r = await c.options(
+        "/api/agents",
+        headers={
+            "Origin": "https://external.example",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "https://external.example"
+    assert r.headers["access-control-allow-credentials"] == "true"
+    assert r.headers["access-control-allow-headers"] == "authorization"
+    assert "GET" in r.headers["access-control-allow-methods"]
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+@pytest.mark.parametrize("carrier", ["bearer", "query"])
+@pytest.mark.parametrize("path", ["/api/agents", "/api/auth/login", "/api/setup/status"])
+async def test_cors_preflight_rejects_agent_token(
+    cors_client, initialized: bool, carrier: str, path: str
+) -> None:
+    """CORS 短路不能绕过 agent 边界，包括公开路径与查询参数令牌。"""
+    c, srv, home = cors_client
+    if initialized:
+        await bootstrap_admin(c, home)
+    assert srv.services is not None
+    secret = srv.services.secret_repo.get("jwt")
+    assert secret is not None
+    token = sign_token(
+        secret, sub=1, uname="admin", role="admin", purpose=PURPOSE_AGENT, agent_id="test"
+    )
+    headers = {
+        "Origin": "https://external.example",
+        "Access-Control-Request-Method": "GET",
+    }
+    params = {}
+    if carrier == "bearer":
+        headers.update(bearer(token))
+    else:
+        params["access_token"] = token
+    r = await c.options(path, headers=headers, params=params)
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "FORBIDDEN"
+    assert "access-control-allow-methods" not in r.headers
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Origin": "https://external.example"}, {"Access-Control-Request-Method": "GET"}],
+)
+async def test_incomplete_cors_preflight_requires_jwt(cors_client, headers: dict[str, str]) -> None:
+    """缺少任一预检头的 OPTIONS 不享受 JWT 豁免。"""
+    c, _srv, home = cors_client
+    await bootstrap_admin(c, home)
+    r = await c.options("/api/agents", headers=headers)
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "MISSING_CREDENTIALS"
+    assert "access-control-allow-methods" not in r.headers
+    if "Origin" in headers:
+        assert r.headers["access-control-allow-origin"] == "https://external.example"
+
+
+async def test_cors_preserves_setup_and_auth_responses(cors_client) -> None:
+    """保留 setup/JWT 拒绝响应及滑动续期响应头的跨域可读性。"""
+    c, srv, home = cors_client
+    headers = {"Origin": "https://external.example"}
+    r = await c.get("/api/agents", headers=headers)
+    assert r.status_code == 503
+    assert r.json() == {"setup_required": True}
+    assert r.headers["access-control-allow-origin"] == headers["Origin"]
+    await bootstrap_admin(c, home)
+    r = await c.get("/api/agents", headers=headers)
+    assert r.status_code == 401
+    assert r.headers["access-control-allow-origin"] == headers["Origin"]
+    assert srv.services is not None and srv.user_manager is not None
+    secret = srv.services.secret_repo.get("jwt")
+    user = srv.user_manager.get("admin")
+    assert secret is not None and user is not None
+    token = sign_token(
+        secret,
+        sub=user.id,
+        uname=user.username,
+        role=user.role,
+        purpose=PURPOSE_ACCESS,
+        ttl_seconds=60,
+    )
+    r = await c.get("/api/auth/me", headers={**headers, **bearer(token)})
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == headers["Origin"]
+    assert ACCESS_TOKEN_RESPONSE_HEADER in r.headers
+    assert ACCESS_TOKEN_RESPONSE_HEADER in r.headers["access-control-expose-headers"]
+
+
+async def test_cors_preflight_rejects_disallowed_origin(cors_client) -> None:
+    """非法来源的无 JWT 预检仍由 CORS 按原策略拒绝。"""
+    c, _srv, _home = cors_client
+    r = await c.options(
+        "/api/agents",
+        headers={"Origin": "https://untrusted.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert r.status_code == 400
+    assert "access-control-allow-origin" not in r.headers

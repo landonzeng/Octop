@@ -5,17 +5,49 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from octop.infra.cron.script_run import _windows_bash_path
 from octop.infra.errors import OctopError
 from octop.infra.setup.password_file import read_password
 from octop.infra.users.password import _COMMON_PASSWORDS, validate_password_policy
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="bash entrypoint helpers")
+
+
+def test_wsl_bash_path_uses_wslpath(monkeypatch: pytest.MonkeyPatch) -> None:
+    interpreter = r"C:\Windows\System32\bash.exe"
+    script = Path(r"C:\Users\octop\cron script.sh")
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "nt")
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert command == [interpreter, "-c", f"wslpath -a -u -- {shlex.quote(str(script))}"]
+        assert kwargs["check"] is False
+        return SimpleNamespace(returncode=0, stdout="/custom/mnt/script.sh\n")
+
+    monkeypatch.setattr("octop.infra.cron.script_run.subprocess.run", fake_run)
+    assert _windows_bash_path(interpreter, str(script)) == "/custom/mnt/script.sh"
+
+
+def test_wsl_bash_path_falls_back_when_wslpath_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    interpreter = r"C:\Windows\System32\bash.exe"
+    script = Path(r"C:\Users\octop\cron script.sh")
+    monkeypatch.setattr("octop.infra.cron.script_run.os.name", "nt")
+    monkeypatch.setattr(
+        "octop.infra.cron.script_run.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    assert _windows_bash_path(interpreter, str(script)) == "/mnt/c/Users/octop/cron script.sh"
+
+
 # Same tests, but runnable anywhere a bash is on PATH (e.g. Git Bash on Windows).
 bash_exe = shutil.which("bash")
 bash_only = pytest.mark.skipif(bash_exe is None, reason="requires a bash shell")
@@ -24,16 +56,94 @@ REPO = Path(__file__).resolve().parents[2]
 ENTRYPOINT = REPO / "deploy" / "docker" / "docker-entrypoint.sh"
 
 
-def _bash_path(path: Path) -> str:
-    """Path bash can open. Git Bash does not treat ``C:\\...`` as a filesystem path."""
-    posix = path.resolve().as_posix()
-    if os.name == "nt" and len(posix) >= 3 and posix[1] == ":":
-        return f"/{posix[0].lower()}{posix[2:]}"
-    return posix
+def _is_wsl_bash(interpreter: str | None) -> bool:
+    """判断解释器是否为 Windows 的 WSL Bash 启动器。"""
+    if os.name != "nt" or interpreter is None:
+        return False
+    normalized = interpreter.replace("/", "\\").lower()
+    return normalized.endswith("\\windows\\system32\\bash.exe")
+
+
+def _bash_path(path: Path, interpreter: str | None = None) -> str:
+    """转换为指定 Bash 可访问的路径。"""
+    resolved = path.resolve()
+    if not _is_wsl_bash(interpreter or bash_exe):
+        posix = resolved.as_posix()
+        if os.name == "nt" and len(posix) >= 3 and posix[1] == ":":
+            return f"/{posix[0].lower()}{posix[2:]}"
+        return posix
+
+    assert interpreter or bash_exe is not None
+    command = f"wslpath -a -u -- {shlex.quote(str(resolved))}"
+    try:
+        result = subprocess.run(
+            [interpreter or bash_exe, "-c", command],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # 全量并发时 WSL 启动可能超时，沿用路径转换失败的回退逻辑。
+        result = None
+    if result is not None and result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    drive, separator, tail = str(resolved).partition(":")
+    if len(drive) == 1 and separator:
+        return f"/mnt/{drive.lower()}{tail.replace(chr(92), '/')}"
+    return str(resolved).replace("\\", "/")
+
+
+def _bash_env(env: dict[str, str]) -> dict[str, str]:
+    """让 WSL Bash 接收测试所需的 Windows 路径环境变量。"""
+    if not _is_wsl_bash(bash_exe):
+        return env
+    path_keys = {"HOME", "OCTOP_HOME", "OCTOP_STUB_LOG"}
+    entries = [
+        f"{key}/p" if key in path_keys else key
+        for key in env
+        if key.startswith("OCTOP_") or key == "PORT" or key in path_keys
+    ]
+    if "PATH" in env:
+        first_path = env["PATH"].split(";", maxsplit=1)[0]
+        env["PATH"] = (
+            f"{_bash_path(Path(first_path), bash_exe)}:"
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        )
+        # PATH 已转换为 Linux 格式，不再使用 /lp 重复转换。
+        entries.append("PATH")
+    env["WSLENV"] = ":".join(dict.fromkeys(entries))
+    return env
+
+
+@pytest.mark.parametrize("wsl", [True, False])
+def test_bash_env_path_format(monkeypatch: pytest.MonkeyPatch, wsl: bool) -> None:
+    """验证 WSL 转换分号 PATH，POSIX 保持冒号 PATH。"""
+    monkeypatch.setattr(f"{__name__}._is_wsl_bash", lambda _interpreter: wsl)
+
+    def fake_bash_path(path: Path, interpreter: str | None = None) -> str:
+        """仅接受 Windows PATH 的首项，避免调用真实 WSL。"""
+        assert str(path) == r"C:\stub-bin"
+        return "/custom/stub-bin"
+
+    monkeypatch.setattr(f"{__name__}._bash_path", fake_bash_path)
+    path = r"C:\stub-bin;C:\Windows" if wsl else "/tmp/stub-bin:/usr/bin"
+    env = _bash_env({"PATH": path})
+    if wsl:
+        assert env["PATH"] == (
+            "/custom/stub-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        )
+        assert env["WSLENV"] == "PATH"
+    else:
+        assert env == {"PATH": path}
 
 
 def _source_helpers() -> str:
-    return f'OCTOP_ENTRYPOINT_LIB=1; source "{_bash_path(ENTRYPOINT)}"'
+    path = shlex.quote(_bash_path(ENTRYPOINT, bash_exe))
+    if _is_wsl_bash(bash_exe):
+        return f'OCTOP_ENTRYPOINT_LIB=1; source <(tr -d "\\r" < {path})'
+    return f"OCTOP_ENTRYPOINT_LIB=1; source {path}"
 
 
 def _bash(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -44,6 +154,7 @@ def _bash(script: str, *, env: dict[str, str] | None = None) -> subprocess.Compl
     merged = os.environ.copy()
     if env:
         merged.update(env)
+    _bash_env(merged)
     return subprocess.run(
         [bash_exe, "-c", script],
         check=False,
@@ -348,17 +459,37 @@ def _run_entrypoint(
     )
     if extra_env:
         env.update(extra_env)
+    _bash_env(env)
+    if _is_wsl_bash(bash_exe):
+        wsl_stub_dir = _bash_path(stub_dir, bash_exe)
+        command = [
+            bash_exe,
+            "-c",
+            f"export PATH={shlex.quote(wsl_stub_dir)}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; tr -d '\\r' | bash -s -- {' '.join(shlex.quote(arg) for arg in args)}",
+        ]
+        script_input = ENTRYPOINT.read_bytes().decode("utf-8")
+    else:
+        command = [bash_exe, _bash_path(ENTRYPOINT, bash_exe), *args]
+        script_input = None
     result = subprocess.run(
-        [bash_exe, str(ENTRYPOINT), *args],
+        command,
         check=False,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         env=env,
         timeout=60,
+        input=script_input,
     )
     calls = [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
     return result, calls
+
+
+@bash_only
+def test_entrypoint_forwards_version_argument(tmp_path: Path) -> None:
+    result, _ = _run_entrypoint(tmp_path, args=("version",))
+    assert result.returncode == 127, result.stdout
+    assert "exec: version: not found" in result.stderr
 
 
 @bash_only
@@ -427,7 +558,7 @@ def test_entrypoint_init_failure_leaves_no_marker_and_retries_next_boot(tmp_path
 def test_entrypoint_warns_when_desktop_shm_is_default(tmp_path: Path) -> None:
     conf = tmp_path / "octop-desktop"
     conf.mkdir()
-    script = _source_helpers() + f'\noctop_warn_small_shm "{_bash_path(conf)}"\n'
+    script = _source_helpers() + f'\noctop_warn_small_shm "{_bash_path(conf, bash_exe)}"\n'
     result = _bash(script, env={"OCTOP_SHM_BYTES": "67108864"})
     assert result.returncode == 0, result.stderr
     assert "--shm-size=1g" in result.stderr
@@ -441,8 +572,8 @@ def test_entrypoint_stays_quiet_when_shm_is_enough(tmp_path: Path) -> None:
     missing = tmp_path / "missing"
     script = (
         _source_helpers()
-        + f'\noctop_warn_small_shm "{_bash_path(conf)}"\n'
-        + f'octop_warn_small_shm "{_bash_path(missing)}"\n'
+        + f'\noctop_warn_small_shm "{_bash_path(conf, bash_exe)}"\n'
+        + f'octop_warn_small_shm "{_bash_path(missing, bash_exe)}"\n'
     )
     result = _bash(script, env={"OCTOP_SHM_BYTES": "1073741824"})
     assert result.returncode == 0, result.stderr
