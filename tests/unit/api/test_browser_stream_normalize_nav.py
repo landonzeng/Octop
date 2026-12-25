@@ -7,6 +7,7 @@ from octop.api.routers.browser.stream import _normalize_nav_url
 
 def test_empty_and_blank() -> None:
     assert _normalize_nav_url("") == ""
+    assert _normalize_nav_url("about:blank") == "about:blank"
     assert _normalize_nav_url("   ") == ""
 
 

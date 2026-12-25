@@ -64,6 +64,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# 无头图表生成，Docker full/lite 均内置。
+charts = ["matplotlib>=3.10,<4"]
 # PEP 621 extras — kept so `pip install -e ".[dev]"` keeps working for
 # legacy / CI flows. `uv sync` reads `[dependency-groups].dev` below.
 dev = [
@@ -113,6 +115,10 @@ dev = [
 
 [project.scripts]
 octop = "octop.cli.main:cli"
+
+[tool.uv.sources]
+# 固定请求级扩展快照实现，保留项目依赖声明中的完整 extras。
+octop-harness = { git = "https://github.com/landonzeng/octop-harness", rev = "1b072ab6ba3b3d499b6ab8348e3cdd9a4bd360da" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/octop"]

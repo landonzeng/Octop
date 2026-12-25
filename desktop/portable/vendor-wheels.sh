@@ -24,7 +24,9 @@ vendor_one() {
 
   req_file="${GREEN_ROOT}/requirements-${plat}.txt"
   echo "[wheels] ${plat}: exporting frozen deps → ${req_file}" >&2
-  uv export --frozen --no-dev --no-emit-project --no-hashes -o "$req_file" >/dev/null
+  # 离线缓存与正式便携包保持相同的浏览器和图表依赖。
+  uv export --project "$REPO_ROOT" --frozen --no-dev --no-emit-project --no-hashes \
+    --extra browser --extra charts -o "$req_file" >/dev/null
   # Keep offline bundles equipped with the same online updater as package.sh.
   echo "uv==${GREEN_UV_VERSION}" >> "$req_file"
 

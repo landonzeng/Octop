@@ -8,11 +8,12 @@ import { createServer } from "node:net";
  * window (another process could steal the port), but the supervisor treats a
  * failed bind as a hard error and reports it rather than silently re-picking.
  */
-export function reserveRandomPort(host = "127.0.0.1"): Promise<number> {
+/** 检查指定监听端口可用；零值才交给系统选择，冲突不自动换端口。 */
+export function reserveRandomPort(host = "127.0.0.1", requestedPort = 0): Promise<number> {
   return new Promise((resolvePromise, reject) => {
     const server = createServer();
     server.once("error", reject);
-    server.listen(0, host, () => {
+    server.listen(requestedPort, host, () => {
       const address = server.address();
       if (address === null || typeof address === "string") {
         server.close();

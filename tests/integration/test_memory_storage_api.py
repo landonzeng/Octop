@@ -188,23 +188,45 @@ async def test_backup_deletion_excludes_maintenance_and_restore(
     )
     base = f"/api/agents/{aid}/memory/storage"
     release = threading.Event()
-    started = threading.Event()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
     def slow_delete(*args):
-        started.set()
+        """通知事件循环删除已启动，并阻塞至互斥断言完成。"""
+        loop.call_soon_threadsafe(started.set)
         assert release.wait(10)
 
     monkeypatch.setattr(sqlite_restore, "delete_backup", slow_delete)
-    deleting = asyncio.create_task(
-        client.request(
-            "DELETE",
-            base + "/backups",
-            headers=auth,
-            json={"confirmed": True, "backup_id": "placeholder"},
-        )
-    )
+    deleting = None
+    waiting_started = None
     try:
-        assert await asyncio.to_thread(started.wait, 5)
+        # 预热路由，将首次懒构建排除在互斥等待预算之外。
+        assert (await client.get(base + "/maintenance", headers=auth)).status_code == 200
+        deleting = asyncio.create_task(
+            client.request(
+                "DELETE",
+                base + "/backups",
+                headers=auth,
+                json={"confirmed": True, "backup_id": "placeholder"},
+            )
+        )
+        waiting_started = asyncio.create_task(started.wait())
+        done, _ = await asyncio.wait(
+            (waiting_started, deleting), timeout=5, return_when=asyncio.FIRST_COMPLETED
+        )
+        if deleting in done:
+            response = deleting.result()
+            pytest.fail(
+                f"DELETE finished before the blocking deletion: "
+                f"HTTP {response.status_code}: {response.text}"
+            )
+        if waiting_started not in done:
+            release.set()
+            response = await deleting
+            pytest.fail(
+                f"Backup deletion did not start within 5 seconds; "
+                f"DELETE subsequently returned HTTP {response.status_code}: {response.text}"
+            )
         assert coordinator.busy
         for method, suffix, body in (
             ("POST", "/maintenance", {"confirmed": True}),
@@ -216,8 +238,17 @@ async def test_backup_deletion_excludes_maintenance_and_restore(
             ).status_code == 409
     finally:
         release.set()
-        response = await deleting
-        memory._checkpointer.conn.close()
-        memory.backend.close()
+        if waiting_started is not None:
+            waiting_started.cancel()
+        try:
+            if deleting is not None:
+                response = await deleting
+        finally:
+            try:
+                if waiting_started is not None:
+                    await asyncio.gather(waiting_started, return_exceptions=True)
+            finally:
+                memory._checkpointer.conn.close()
+                memory.backend.close()
     assert response.status_code == 204
     assert not coordinator.busy

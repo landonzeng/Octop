@@ -54,9 +54,12 @@ import SkillRecordGuideModal from "../../../components/SkillRecordGuideModal";
 import BrowserViewer, {
   type BrowserViewerHandle,
 } from "../../../components/BrowserViewer";
-import { browserApi } from "../../../api/modules/browser";
+import {
+  browserApi,
+  type BrowserEnvStatus as EnvStatus,
+} from "../../../api/modules/browser";
 import * as chatStore from "../../Chat/hooks/chatStore";
-import { request } from "../../../api/request";
+import { browserStartUrl } from "../../../utils/browserTabs";
 import { normalizeUrl } from "../../../utils/normalizeUrl";
 import { clearCanvas } from "../../../utils/browserCanvas";
 import {
@@ -99,20 +102,6 @@ interface ViewSession {
   id: string;
   url: string;
   tabs: BrowserTab[];
-}
-
-interface EnvStatus {
-  playwright: boolean;
-  browsers_ok: boolean;
-  harness_browser: boolean;
-  /** True when Playwright-managed Chromium dirs exist (uninstall target). */
-  playwright_chromium?: boolean;
-  chrome_path?: string | null;
-  /** "system" | "playwright" when browsers_ok */
-  chrome_source?: "system" | "playwright" | null;
-  error: string | null;
-  /** Image shipped Chromium; the user has not confirmed enablement. */
-  needs_enable?: boolean;
 }
 
 type InstallPhase =
@@ -324,7 +313,10 @@ export default function RemoteBrowserPage({
 
   const [session, setSession] = useState<ViewSession | null>(null);
   const [creating, setCreating] = useState(false);
-  const [navUrl, setNavUrl] = useState(DEFAULT_START_URL);
+  // 默认页只在没有手输或恢复地址时显示，异步探测不写入地址栏状态。
+  const startUrl = envStatus ? envStatus.start_url || DEFAULT_START_URL : "";
+  const [address, setNavUrl] = useState<string | null>(null);
+  const navUrl = address ?? startUrl;
   const urlEditingRef = useRef(false);
   // Default to closed; only auto-open when the user explicitly opened it last
   // time (so the choice survives page switches via localStorage).
@@ -465,7 +457,7 @@ export default function RemoteBrowserPage({
   const refreshEnv = useCallback(async (): Promise<EnvStatus | null> => {
     setEnvLoading(true);
     try {
-      const env = await request<EnvStatus>("/browser/env-status");
+      const env = await browserApi.checkEnvStatus();
       setEnvStatus(env);
       return env;
     } catch (err: unknown) {
@@ -671,21 +663,24 @@ export default function RemoteBrowserPage({
   }, []);
 
   const createSession = useCallback(async () => {
-    if (!browserProfile) return;
+    const target = browserStartUrl(navUrl, startUrl);
+    if (!browserProfile || !target) return;
     setCreating(true);
     try {
-      startStream(browserProfile, normalizeUrl(navUrl) || DEFAULT_START_URL);
+      setNavUrl(target);
+      startStream(browserProfile, target);
     } catch (err: unknown) {
       showApiError(err, t("remoteBrowser.createSessionFailed"), t);
     } finally {
       setCreating(false);
     }
-  }, [browserProfile, navUrl, startStream, t]);
+  }, [browserProfile, navUrl, startStream, startUrl, t]);
 
   const closeSession = useCallback(() => {
     disconnect();
     profileIdRef.current = null;
     setSession(null);
+    setNavUrl(null);
     setFrameReady(false);
     setStreamActive(false);
     try {
@@ -1450,7 +1445,7 @@ export default function RemoteBrowserPage({
               skillName={skillName}
               onSkillNameSet={setSkillName}
               browserSessionActive={!!session}
-              browserStarting={creating}
+              browserStarting={creating || envLoading}
               onStartBrowser={() => void createSession()}
             />
           )}

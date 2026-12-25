@@ -18,10 +18,11 @@ from unittest.mock import AsyncMock, patch
 
 
 async def test_env_status_returns_shape(env: Any) -> None:
-    c, _srv, auth = env
+    c, srv, auth = env
     r = await c.get("/api/browser/env-status", headers=auth)
     assert r.status_code == 200
     body = r.json()
+    assert body["start_url"] == srv.services.config.browser_start_url
     assert "playwright" in body
     assert "browsers_ok" in body
     assert isinstance(body["playwright"], bool)

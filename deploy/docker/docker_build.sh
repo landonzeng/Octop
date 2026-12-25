@@ -22,6 +22,16 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
+# 显式离线交付不影响默认仅构建及 CI 的跨平台参数。
+# Windows Git Bash 默认输出 /d/ReleasePackages/Octop/Linux；其他平台须传输出根。
+if [[ "${1:-}" == --offline-delivery ]]; then
+    shift
+    if command -v python >/dev/null 2>&1; then
+        exec python "$REPO_ROOT/deploy/docker/package-offline.py" "$@"
+    fi
+    exec python3 "$REPO_ROOT/deploy/docker/package-offline.py" "$@"
+fi
+
 IMAGE_TAG="${1:-octop:latest}"
 shift 2>/dev/null || true
 

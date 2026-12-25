@@ -11,11 +11,11 @@ const pkg = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8"))
 };
 const productVersion = process.env.OCTOP_VERSION ?? pkg.version;
 const electronVersion = productVersion.replace(
-  /^(\d+\.\d+\.\d+)(a|b|rc)(\d+)$/,
+  /^(\d+\.\d+\.\d+)(a|b|rc)(\d+(?:\.\d+)?)$/,
   (_match, base: string, stage: string, number: string) =>
     `${base}-${{ a: "alpha", b: "beta", rc: "rc" }[stage as "a" | "b" | "rc"]}.${number}`,
 );
-if (!/^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/.test(electronVersion)) {
+if (!/^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+(?:\.\d+)?)?$/.test(electronVersion)) {
   throw new Error(`Unsupported Octop release version: ${productVersion}`);
 }
 const artifactName = process.env.OCTOP_PLATFORM

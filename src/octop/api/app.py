@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import mimetypes
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
@@ -293,8 +293,17 @@ def build_app(server: OctopServer) -> FastAPI:
     bind_loopback_app(app)
     _install_exception_handlers(app)
 
+    from octop.api.middleware.bridge_proxy import install as install_bridge_proxy
+
+    # Bridge proxy must sit inside JWT auth so ``request.state.octop_user`` is set
+    # (Starlette runs the last-added middleware first).
+    install_bridge_proxy(app, server)
+    install_jwt_auth(app, server)
+    install_setup_lockdown(app, server)
+
+    # CORS 保持在 setup/JWT 外侧，保留初始化前预检及认证错误的 CORS 响应头。
     if cfg and cfg.cors_origins:
-        from octop.api.deps import ACCESS_TOKEN_RESPONSE_HEADER
+        from octop.api.deps import ACCESS_TOKEN_RESPONSE_HEADER, enforce_agent_token_boundary
 
         app.add_middleware(
             CORSMiddleware,
@@ -305,13 +314,25 @@ def build_app(server: OctopServer) -> FastAPI:
             expose_headers=[ACCESS_TOKEN_RESPONSE_HEADER],
         )
 
-    from octop.api.middleware.bridge_proxy import install as install_bridge_proxy
-
-    # Bridge proxy must sit inside JWT auth so ``request.state.octop_user`` is set
-    # (Starlette runs the last-added middleware first).
-    install_bridge_proxy(app, server)
-    install_jwt_auth(app, server)
-    install_setup_lockdown(app, server)
+        @app.middleware("http")
+        async def _cors_agent_boundary(
+            request: Request,
+            call_next: Callable[[Request], Awaitable[Response]],
+        ) -> Response:
+            """在 CORS 短路预检前执行 agent 边界，其他请求仍由 JWT 中间件处理。"""
+            if (
+                request.method == "OPTIONS"
+                and "origin" in request.headers
+                and "access-control-request-method" in request.headers
+            ):
+                try:
+                    enforce_agent_token_boundary(request, server)
+                except OctopError as exc:
+                    locale = resolve_request_locale(request)
+                    return JSONResponse(
+                        status_code=exc.status, content=exc.to_envelope(locale=locale)
+                    )
+            return await call_next(request)
 
     if server.app_runtime is not None and server.app_runtime.bridge_manager is not None:
         from octop.api.bridge_peer import prepare_peer_dashboard_turn
@@ -342,6 +363,7 @@ def build_app(server: OctopServer) -> FastAPI:
         app_config,
         auth,
         auth_device,
+        auth_external,
         auth_ldap,
         auth_mfa,
         auth_oauth,
@@ -423,6 +445,7 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(auth_device.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oidc.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oauth.router, "/api/auth", ["auth"]),
+            _RouterMount(auth_external.router, "/api/auth", ["auth"]),
             _RouterMount(auth_ldap.router, "/api/auth", ["auth"]),
             _RouterMount(invites.public_router, "/api/auth/invite", ["auth"]),
             _RouterMount(preferences.router, "/api", ["auth"]),

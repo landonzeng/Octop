@@ -270,6 +270,33 @@ test("a refusal from the sidecar is passed back, not turned into a tunnel", asyn
   }
 });
 
+test("IPv6 后端使用裸 TCP 地址和带括号的 Host/Origin，relay 仍只监听 IPv4 回环", async () => {
+  const server = createHttpServer();
+  let seen: IncomingMessage["headers"] = {};
+  server.on("upgrade", (req, socket) => {
+    seen = req.headers;
+    socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "::1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const relay = new WsRelay({ backendPort: () => address.port, backendHost: () => "::1", allowedOrigin: ORIGIN });
+  try {
+    const endpoint = await relay.start();
+    assert.ok(endpoint.baseUrl.startsWith("ws://127.0.0.1:"));
+    const result = await dial(Number(new URL(endpoint.baseUrl).port), `/${endpoint.token}/api/ws`);
+    assert.equal(result.status, 401);
+    assert.equal(seen.host, `[::1]:${address.port}`);
+    assert.equal(seen.origin, `http://[::1]:${address.port}`);
+  } finally {
+    await relay.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("stop() refuses connections afterwards", async () => {
   const relay = new WsRelay({ backendPort: () => 1, allowedOrigin: ORIGIN });
   const endpoint = await relay.start();

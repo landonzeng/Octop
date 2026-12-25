@@ -13,14 +13,37 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import AnyHttpUrl
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_UPLOAD_MB = 100
 MIN_MAX_UPLOAD_MB = 1
 MAX_MAX_UPLOAD_MB = 1024
 DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES = 30
+DEFAULT_BROWSER_START_URL = "https://cloud.tencent.com"
 DEFAULT_THEME = "default"
 _THEME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _browser_start_url() -> str:
+    """读取工作台启动页，非法配置仅记录变量名，避免泄露凭据。"""
+    value = os.environ.get("OCTOP_BROWSER_START_URL", "").strip()
+    if not value or value == "about:blank":
+        return value or DEFAULT_BROWSER_START_URL
+    try:
+        parsed = urlparse(value)
+        if (
+            parsed.hostname
+            and parsed.username is None
+            and not re.search(r"[\\\s\x00-\x1f\x7f]", value)
+            and AnyHttpUrl(value).host
+        ):
+            return value
+    except ValueError:
+        pass
+    logger.warning("Invalid OCTOP_BROWSER_START_URL; using default")
+    return DEFAULT_BROWSER_START_URL
 
 
 def normalize_theme_id(value: object) -> str:
@@ -169,6 +192,8 @@ class OctopConfig:
     capabilities: CapabilitiesConfig = field(default_factory=CapabilitiesConfig)
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     browser_idle_timeout_minutes: int = DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES
+    # 工作台新会话启动页，仅由部署环境指定。
+    browser_start_url: str = field(default=DEFAULT_BROWSER_START_URL, repr=False)
     # External origin when a TLS-terminating proxy omits X-Forwarded-Proto.
     # Empty means "use the request". No path, query, or fragment.
     public_base_url: str = ""
@@ -181,6 +206,7 @@ class OctopConfig:
 def _defaults_for_file() -> dict[str, Any]:
     data = asdict(OctopConfig())
     data.pop("database_in_file", None)
+    data.pop("browser_start_url", None)
     db = dict(data["database"])
     db.pop("password", None)
     db.pop("url", None)
@@ -855,6 +881,7 @@ def load_config(path: Path) -> OctopConfig:
         backup=backup,
         capabilities=capabilities,
         max_upload_mb=int(merged.get("max_upload_mb", DEFAULT_MAX_UPLOAD_MB)),
+        browser_start_url=_browser_start_url(),
         browser_idle_timeout_minutes=max(
             0,
             int(

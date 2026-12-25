@@ -30,7 +30,7 @@ ALL_PLATS=(
 # path component). PyPI wheels keep the PEP 427 name and are not renamed here.
 octop_version() {
   sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
-    "${REPO_ROOT}/pyproject.toml" | head -1
+    "${REPO_ROOT}/pyproject.toml" | head -1 | sed -E 's/[.]post([0-9]+)$/.\1/'
 }
 
 portable_zip_basename() {

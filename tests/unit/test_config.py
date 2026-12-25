@@ -11,6 +11,29 @@ from psycopg.conninfo import conninfo_to_dict
 from octop.config import load_config, parse_database_config
 
 
+@pytest.mark.parametrize("url", ["about:blank", "http://portal:8080/home?q=1#x", "https://lan"])
+def test_browser_start_url(tmp_path: Path, monkeypatch, url: str) -> None:
+    """启动页仅取自环境，不写入默认配置文件。"""
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("OCTOP_BROWSER_START_URL", f" {url} ")
+    assert load_config(path).browser_start_url == url
+    assert "browser_start_url" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [None, "  ", "javascript:secret", "https://a:secret@lan", "http://", "http://lan:65536"],
+)
+def test_browser_start_url_fallback(tmp_path: Path, monkeypatch, caplog, url: str | None) -> None:
+    """缺省或非法值安全回退，不记录敏感配置。"""
+    if url is None:
+        monkeypatch.delenv("OCTOP_BROWSER_START_URL", raising=False)
+    else:
+        monkeypatch.setenv("OCTOP_BROWSER_START_URL", url)
+    assert load_config(tmp_path / "config.json").browser_start_url == "https://cloud.tencent.com"
+    assert "secret" not in caplog.text
+
+
 def test_defaults_when_missing(tmp_path: Path):
     cfg_path = tmp_path / "config.json"
     cfg = load_config(cfg_path)
