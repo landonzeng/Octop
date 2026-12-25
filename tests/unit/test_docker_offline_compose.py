@@ -858,7 +858,7 @@ def test_release_stream_failure_cleans_all_partial_outputs(tmp_path, monkeypatch
 
 
 def test_release_workflow_requires_desktop_and_docker_from_same_run():
-    """锁定发布依赖、复用跳过、下载隔离及保留 COS 的 Release 附件契约。"""
+    """锁定发布依赖、复用跳过、下载隔离及仅上游执行 COS 上传的契约。"""
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/octop-desktop.yml").read_text(encoding="utf-8")
     )
@@ -912,6 +912,19 @@ def test_release_workflow_requires_desktop_and_docker_from_same_run():
     assert cos["needs"] == "release"
     assert cos["with"]["tag"] == "${{ needs.release.outputs.tag }}"
     assert cos["with"]["patterns"] == "Octop-portable-*,Octop-desktop-*"
+    reusable_cos_condition = (
+        "${{ always() && needs.release.result == 'success' && "
+        "github.repository == 'TencentCloud/Octop' }}"
+    )
+    assert cos["if"] == reusable_cos_condition
+    fnos_workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/fnos-build-fpk.yml").read_text(encoding="utf-8")
+    )
+    assert fnos_workflow["jobs"]["upload-cos"]["if"] == reusable_cos_condition
+    upload_workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/upload-release-cos.yml").read_text(encoding="utf-8")
+    )
+    assert upload_workflow["jobs"]["upload"]["if"] == "github.repository == 'TencentCloud/Octop'"
     upload = next(
         step for step in release["steps"] if step.get("name") == "Upload to GitHub Release"
     )

@@ -62,6 +62,8 @@ concurrency:
 jobs:
   upload:
     name: Upload ${{ inputs.tag }}
+    # 仅 TencentCloud/Octop 上游上传；fork 的自动与手工触发均跳过。
+    if: github.repository == 'TencentCloud/Octop'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

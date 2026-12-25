@@ -719,9 +719,10 @@ jobs:
   upload-cos:
     name: Upload desktop packages to COS
     needs: release
+    # 仅 TencentCloud/Octop 上游上传；fork 中 skipped 是预期结果。
     # attach_from_run skips the package jobs. A plain success check then skips
     # this reusable workflow even after the release job itself succeeded.
-    if: ${{ always() && needs.release.result == 'success' }}
+    if: ${{ always() && needs.release.result == 'success' && github.repository == 'TencentCloud/Octop' }}
     uses: ./.github/workflows/upload-release-cos.yml
     with:
       tag: ${{ needs.release.outputs.tag }}

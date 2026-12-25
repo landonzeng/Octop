@@ -530,9 +530,10 @@ jobs:
   upload-cos:
     name: Upload FPK to COS
     needs: [release, version]
+    # 仅 TencentCloud/Octop 上游上传；fork 中 skipped 是预期结果。
     # release uses always() because native jobs can be skipped. Without always()
     # here, that skip cancels this reusable workflow after release succeeded.
-    if: ${{ always() && needs.release.result == 'success' }}
+    if: ${{ always() && needs.release.result == 'success' && github.repository == 'TencentCloud/Octop' }}
     uses: ./.github/workflows/upload-release-cos.yml
     with:
       tag: ${{ needs.version.outputs.tag }}

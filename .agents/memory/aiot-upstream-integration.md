@@ -2,7 +2,7 @@
 name: aiot-upstream-integration
 description: Pair Octop and Harness fork revisions for AIOT upgrades (同步上游、迁移定制、请求隔离、离线发布).
 type: project
-updated: 2026-12-17
+updated: 2026-12-26
 source: session
 evidence:
   - https://github.com/landonzeng/Octop/releases/tag/v1.0.3b12.2
@@ -16,6 +16,8 @@ AIOT ships a tested pair of fork commits. Historical example only, not local sta
 **Why:** A Git fixture run by a hook previously polluted shared repository configuration in a linked worktree. Independent clones isolate that risk. Matching branch names do not select a dependency, floating refs drift, and installing the Octop wheel alone does not guarantee the custom Harness selected by uv.
 
 **How to apply:** Follow the [root constraints](../../AGENTS.md) for the current task. This fork procedure does not change upstream production release policy.
+
+**Release COS（用户明确规则）:** 只有 `TencentCloud/Octop` 上游可以上传 Release COS。`landonzeng/Octop` 不执行 Desktop、FnOS 或手工 `upload-release-cos.yml` 的 COS 上传，也不得配置 COS secrets 绕过；这些上传任务显示 skipped 是预期结果，不是失败。GitHub Release 构建与附件上传仍按原流程执行。
 
 ## Maintenance sequence
 
